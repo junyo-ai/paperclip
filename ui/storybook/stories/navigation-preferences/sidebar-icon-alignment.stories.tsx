@@ -5,7 +5,7 @@ import { expect, within } from "storybook/test";
 import { appearanceForPalette, type Agent } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { buildPinnedNavigationItems } from "@/components/CoordinatorSidebar";
-import { PinnedNavigationList } from "@/components/PinnedNavigationList";
+import { PinnedNavigationList } from "@/components/SortablePinnedDnd";
 import { SidebarNavItem } from "@/components/SidebarNavItem";
 import { SidebarSection } from "@/components/SidebarSection";
 import { StatusIcon } from "@/components/StatusIcon";
@@ -40,7 +40,7 @@ function SidebarIconAlignment() {
     <nav className="design-sidebar-navigation" aria-label="Mixed navigation icons">
       <SidebarSection label="Pinned">
         <PinnedNavigationList items={buildPinnedNavigationItems(pins, agents, [{ to: "/routines", label: "Routines", icon: Repeat }])}
-          rail={false} onReorder={setPins} onUnpin={key => setPins(previous => previous.filter(item => item !== key))} />
+          onReorder={setPins} onUnpin={key => setPins(previous => previous.filter(item => item !== key))} />
       </SidebarSection>
       <SidebarSection label="Recents">
         <div className="design-sidebar-recent-list">

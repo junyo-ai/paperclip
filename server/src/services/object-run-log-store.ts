@@ -235,6 +235,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const store = journal(logRef);
       const writer = await store.claim({
         assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: input.newRun,
         signal: input.signal,
       });
       const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);
@@ -398,6 +399,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         content: Buffer.concat(parts).toString("utf8"),
         nextOffset: nextOffset ?? offset + bytes.length,
       };
+    },
+    async remove(handle, signal) {
+      if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
+      await journal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors() {
       await Promise.all([...writers.values()].map(flush));

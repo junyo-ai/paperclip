@@ -8,7 +8,16 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction } from "@paperclipai/shared";
+import {
+  AI_CONNECTION_CAPABILITIES,
+  aiProviderSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
+  type AiAuthMethod,
+  type ConnectionIntentInteraction,
+  type Issue,
+} from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -37,6 +46,8 @@ import {
 
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 export interface ConnectionIntentInteractionBodyProps {
   footerSlot?: ReactNode;
@@ -110,13 +121,41 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
+      if (
+        Boolean(updatedInteraction.sourceRunId)
+        && isSatisfiedConnectionIntent(updatedInteraction, { purpose: "ai", excludeAgentSetup: true })
+      ) {
+        queryClient.setQueriesData<Issue>(
+          { queryKey: ["issues", "detail"] },
+          (current) => {
+            if (
+              !current
+              || !current.interruption
+              || current.id !== updatedInteraction.issueId
+              || current.interruption.observedRunId !== updatedInteraction.sourceRunId
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              interruption: projectRepairedAiAuthInterruption(current.interruption),
+            };
+          },
+        );
+      }
     }
     await Promise.all([
       // Task routes may key these caches by either UUID or human identifier.
       // Prefix invalidation reaches the mounted task without requiring that
       // routing identity to leak into the reusable interaction card.
+      queryClient.invalidateQueries({ queryKey: ["connection-intent", interaction.id, "setup-options"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "runs"] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.allRecoveryActions(interaction.issueId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(interaction.companyId) }),
     ]);
   };
   const returnFocusToCard = () => {
@@ -141,6 +180,7 @@ export function ConnectionIntentInteractionBody({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
     queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
     enabled: isAddressee && isPending,
+    staleTime: 30_000,
     refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);
@@ -171,7 +211,11 @@ export function ConnectionIntentInteractionBody({
       interaction.payload.requestingAgentId, interaction.id, connectionId, interaction.companyId,
     ),
     onSuccess: async (updatedInteraction) => {
-      await invalidateTask(updatedInteraction);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: ["agents"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) }),
+      ]);
       setAdoptionConnectionId(null);
       setOpen(false);
       returnFocusToCard();
@@ -242,21 +286,24 @@ export function ConnectionIntentInteractionBody({
             runtimeConfig: { ...agent.runtimeConfig, aiConnection: { ...binding, method: result.method, connectionId: result.connectionId, grantId: result.grantId } },
           }, interaction.companyId);
         }
-        await queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) });
       }
       if (result.generation === setupGeneration.current) await finishNewConnection(result);
     },
   });
 
+  const isLowTrustRequester = setupQuery.data?.requestedAgentLowTrust === true;
   const setupProps: ConnectionSetupFlowProps | null = setupQuery.data ? {
     host: "dialog",
     upstreamServiceName: interaction.payload.upstreamService?.name,
     serviceSlug: interaction.payload.serviceSlug.startsWith("connection:") ? undefined : interaction.payload.serviceSlug,
     configuredConnection: interaction.payload.serviceSlug.startsWith("connection:") ? setupQuery.data.existingConnections[0] : undefined,
-    // Tool setup uses the same audience defaults and controls as Apps.
+    // Tool setup uses the same audience defaults and controls as Apps, except
+    // low-trust requesters must always receive a dedicated per-agent connection.
     // Runtime authentication and inboxes still belong to the requesting agent.
-    requestedAgentId: interaction.payload.purpose ? setupQuery.data.requestedAgentId : undefined,
-    requiredAgentId: interaction.payload.purpose ? undefined : setupQuery.data.requestedAgentId,
+    requestedAgentId: interaction.payload.purpose || isLowTrustRequester ? setupQuery.data.requestedAgentId : undefined,
+    requiredAgentId: interaction.payload.purpose || isLowTrustRequester ? undefined : setupQuery.data.requestedAgentId,
+    forceNewConnection: !interaction.payload.purpose && isLowTrustRequester ? true : undefined,
     setupAccess: setupQuery.data.interaction?.payload.setupAccess,
     aiConnection: setupQuery.data.aiConnection,
     interactionId: interaction.id,
@@ -364,7 +411,7 @@ export function ConnectionIntentInteractionBody({
     const busy = completeMutation.isPending || declineMutation.isPending;
     const askFirst = accessRequest.tools.filter(tool => tool.permission === "ask_first").length;
     return <div id={focusTargetId} ref={focusTargetRef} tabIndex={-1} data-testid="connection-intent-focus-target">
-      <div data-testid="connection-intent-access-request" className="space-y-4">
+      <div data-testid="connection-intent-access-request" className={cn("space-y-4", ANALYTICS_MASK_CLASS)}>
         <NeedsYouPanel>
           {artifactRow}
           <NeedsYouPanelRow icon={serviceLogo} title={`${interaction.payload.serviceName} · ${accessRequest.connectionName}`}
@@ -399,7 +446,7 @@ export function ConnectionIntentInteractionBody({
         <div className="flex items-center gap-3">
           <AgentAvatar agent={agentQuery.data ?? { id: interaction.payload.requestingAgentId, name: interaction.payload.requestingAgentName }} size={32} label={interaction.payload.requestingAgentName} />
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium text-foreground">Grant {interaction.payload.requestingAgentName} access to “{accessRequest.connectionName}”?</p>
+            <p className={cn("text-sm font-medium text-foreground", ANALYTICS_MASK_CLASS)}>Grant {interaction.payload.requestingAgentName} access to “{accessRequest.connectionName}”?</p>
           </div>
           <AppLogo name={interaction.payload.serviceName} logoUrl={interaction.payload.serviceLogoUrl} darkLogoUrl={interaction.payload.serviceDarkLogoUrl} size={32} />
         </div>
@@ -460,7 +507,7 @@ export function ConnectionIntentInteractionBody({
         </Button>
       </div>
     : selectedReady ? <div className="space-y-3">
-        <p className="text-sm">{repair.connection.name} is ready.</p>
+        <p className={cn("text-sm", ANALYTICS_MASK_CLASS)}>{repair.connection.name} is ready.</p>
         <Button disabled={completeMutation.isPending} onClick={() => completeMutation.mutate(repair.connection.id)}>
           {completeMutation.isPending ? "Continuing…" : "Continue task"}
         </Button>
@@ -485,7 +532,7 @@ export function ConnectionIntentInteractionBody({
         allAgents={false}
         onComplete={(result) => selectAiAccountMutation.mutate({ ...result, generation })}
         onCancel={() => { closeSetup(); returnFocusToCard(); }}
-      /> : <p role="status" className="text-sm text-muted-foreground">
+      /> : <p role="status" className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
         {repair.connection.ownership === "personal" ? `${repair.connection.ownerName ?? "The account owner"} must reconnect ${repair.connection.name}.` : `The account owner must reconnect ${repair.connection.name}.`}
         {" "}You can continue here once it is restored.
       </p>
@@ -513,6 +560,7 @@ export function ConnectionIntentInteractionBody({
     ? "This task can’t run until the agent has a valid AI connection. Connect here and the task will resume automatically."
     : isChatHandoff ? "Complete the human sign-in step in the saved setup. Your task continues when the connection is ready."
     : isEmail ? "Connect AgentMail to create an email address for this agent."
+    : isLowTrustRequester ? "Low-trust agents can’t use company-wide connections. Connect a dedicated account assigned explicitly to this agent."
     : "New connections default to all agents; you can choose fewer during setup. Reusing an account adds access for this agent.";
   // Paper "Connect a service": a plain connect names the service and its state
   // in the panel; AI, email and chat setups keep their own headline there.
@@ -604,7 +652,7 @@ export function ConnectionIntentInteractionBody({
                 </Button>
               </DialogTrigger>
               <DialogContent
-                className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl"
+                className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
                 showCloseButton={false}
                 onCloseAutoFocus={(event) => {
                   event.preventDefault();

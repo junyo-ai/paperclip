@@ -3,7 +3,7 @@ import { idleWorkSnapshot } from "../services/task-admission.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, closeFileStorageDb, closeLivenessDb, closeRegisteredClients, createDb, heartbeatRuns } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -32,6 +32,9 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
   const tasks = new Map<string, { nextRunAt?: () => number | null; hasPending: () => Promise<boolean> }>();
   const errors: unknown[] = [];
   const passes = new Set<Promise<unknown>>();
+  // The queue each pending pass belongs to, so a bounded wait can say which
+  // queue it was still waiting for.
+  const passQueues = new Map<Promise<unknown>, string>();
   const extraStops: Array<() => Promise<void>> = [];
   const extraDeadlines: Array<() => number | null> = [];
   beforeAll(async () => {
@@ -52,7 +55,24 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
     vi.useRealTimers(); vi.restoreAllMocks();
     expect(errors).toEqual([]);
   });
-  afterAll(async () => { meter?.uninstall(); await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
+  afterAll(async () => {
+    const failures: unknown[] = [];
+    for (const close of [
+      async () => { meter?.uninstall(); },
+      async () => { if (db) await closeFileStorageDb(db, 1); },
+      async () => { if (db) await closeLivenessDb(db, 1); },
+      async () => { await db?.$client.end({ timeout: 1 }); },
+      async () => {
+        const url = external ?? database?.connectionString;
+        if (url) await closeRegisteredClients(url, { scope: "database" });
+      },
+      async () => { await database?.cleanup(); },
+    ]) {
+      try { await close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, "Issue recovery fixture teardown failed");
+  });
   async function start(options: { backstopMs?: number; fullBackstopMs?: number } = { backstopMs: 0 }) {
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !draining, canReconcile: () => true,
       onError: error => errors.push(error) });
@@ -61,8 +81,9 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
     coordinator.register = (queue, task) => {
       tasks.set(queue, task);
       return register(queue, { ...task, run: signal => {
-        const work = task.run(signal); passes.add(work);
-        void work.then(() => passes.delete(work), () => passes.delete(work));
+        const work = task.run(signal); passes.add(work); passQueues.set(work, queue);
+        const done = () => { passes.delete(work); passQueues.delete(work); };
+        void work.then(done, done);
         return work;
       } });
     };
@@ -254,5 +275,7 @@ export function issueRecoveryFixture(options: { meter?: boolean } = {}) {
     set draining(value: typeof draining) { draining = value; },
     get errors() { return errors; },
     get passes() { return passes; },
+    /** The queues of the passes still pending, for a bounded wait's message. */
+    pendingPassQueues: () => [...passes].map(pass => passQueues.get(pass) ?? "?"),
   };
 }

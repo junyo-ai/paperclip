@@ -1,18 +1,19 @@
 import { describeError } from "@/api/errors";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Loader2 } from "lucide-react";
 import { aiRoutingModel, isAiConnectionCompatible, type Agent, type AiConnectionBinding, type AiConnectionList } from "@paperclipai/shared";
 import { agentsApi, type AdapterModel } from "@/api/agents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
-import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
+import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, bulkModelCatalog, groupBulkProblems, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
+import { modelDisplayLabel, modelDisplayName } from "@/lib/model-display-name";
 import { nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentIdentityChipContent, agentIdentityChipClass } from "./AgentIdentityChip";
 import { ModelDropdown } from "@/components/AgentConfigForm";
 import { AiConnectionField, aiProviderForAdapter } from "@/components/ai-connections/AiConnectionField";
-import { bindingProblem } from "@/components/ai-connections/model";
+import { aiConnectionDisplayLabel, bindingProblem, isAiConnectionCompatibleForSelection } from "@/components/ai-connections/model";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -20,6 +21,11 @@ import { useTranslation } from "@/i18n";
 
 type Catalog = { agent: Agent; accounts: AiConnectionList; binding: AiConnectionBinding | undefined; models: AdapterModel[]; restricted: boolean };
 type Failure = { agent: Agent; message: string };
+
+const modelGroup = (model: AdapterModel) => {
+  const { name, via } = modelDisplayName(model.id);
+  return via && model.label === modelDisplayLabel(model.id) ? { group: via, label: name } : null;
+};
 
 export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClose }: {
   companyId: string; agents: Agent[]; totalSelected: number; onClose: (updatedIds: string[], complete?: boolean) => void;
@@ -50,6 +56,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
         const connection = resolveBulkConnection(effective, accounts);
         const routing = connection?.routing;
         const openRouter = routing?.kind === "openrouter" || (!routing && effective?.provider === "openrouter");
+        const boundless = routing?.kind === "boundless";
         const nativeCatalog = nativeTaskModelCatalogOptions(agent);
         let models: AdapterModel[];
         if (routing?.models.length) {
@@ -59,16 +66,18 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
           // the existing unrestricted manual-model configuration path.
           models = [];
         } else {
-          const type = nativeCatalog ? "paperclip_runner" : openRouter ? "opencode_local" : harness;
+          const type = nativeCatalog ? "paperclip_runner" : (openRouter || boundless) ? "opencode_local" : harness;
           const options = nativeCatalog
             ? { provider: "acpx", ...nativeCatalog, aiConnection: effective, environmentId: agent.defaultEnvironmentId }
             : openRouter ? { provider: "openrouter" }
+            : boundless ? { provider: "boundless" }
             : { environmentId: agent.defaultEnvironmentId };
           const key = JSON.stringify([type, options]);
           let request = modelRequests.get(key);
           if (!request) { request = agentsApi.adapterModels(companyId, type, options); modelRequests.set(key, request); }
           models = await request;
           if (openRouter && !["opencode_local", "pi_local"].includes(harness)) models = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+          if (boundless && routing) models = models.map(m => ({ ...m, id: aiRoutingModel(routing, harness, m.id) }));
         }
         const restricted = Boolean(routing?.models.length || openRouter || harness === "copilot_runtime");
         return { agent, accounts, binding: effective, models, restricted } satisfies Catalog;
@@ -78,8 +87,16 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
   });
   const rows = catalogs.data?.filter((r): r is Catalog => !("error" in r)) ?? [];
   const loadErrors = catalogs.data?.filter(r => "error" in r) ?? [];
-  const availableModels = [...new Map(rows.flatMap(r => r.models).map(m => [m.id, m])).values()]
-    .filter(m => rows.every(r => !r.restricted || r.models.some(other => other.id === m.id)));
+  const { models: availableModels, labels: modelLabels } = useMemo(
+    () => bulkModelCatalog(catalogs.data?.filter((r): r is Catalog => !("error" in r)) ?? []),
+    [catalogs.data],
+  );
+  const modelName = (id: string | null | undefined) => id ? modelLabels.get(id) ?? modelDisplayLabel(id) : t("roster.bulk.harnessDefault", { defaultValue: "Harness default" });
+  const connectionName = (value: AiConnectionBinding | ReturnType<typeof agentConnection>, accounts?: AiConnectionList) => {
+    const connection = value && value.mode !== "router" && value.mode !== "responsible_user"
+      ? accounts?.connections.find(c => c.id === value.connectionId && c.grantId === value.grantId) : undefined;
+    return connection ? aiConnectionDisplayLabel(connection) : bulkConnectionName(value, accounts);
+  };
   const allowManualModel = rows.length === targets.length && rows.every(r => !r.restricted);
   const changed = targets.filter(a => (changeConnection && binding && !sameBinding(binding, agentConnection(a))) || (changeModel && model && model !== agentDefaultModel(a)));
   const missing = (!changeConnection && !changeModel) || (changeConnection && !binding) || (changeModel && !model);
@@ -92,14 +109,18 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
       problem = bindingProblem(row.binding, { companyId, provider: row.binding.provider }, row.accounts.connections, row.accounts.currentUserId, agent.id);
       if (!problem && !isAiConnectionCompatible(row.binding, harness, nextModel)) problem = t("roster.bulk.incompatibleModel", { defaultValue: "Choose a model compatible with this connection." });
     }
-    if (!problem && row.restricted && !row.models.some(m => m.id === nextModel)) problem = t("roster.bulk.modelNotAvailable", { model: nextModel ?? t("roster.bulk.harnessDefault", { defaultValue: "Harness default" }), defaultValue: "{{model}} isn’t available on this connection. Choose a different connection or change the default model." });
+    if (!problem && row.restricted && !row.models.some(m => m.id === nextModel)) problem = t("roster.bulk.modelNotAvailable", { model: modelName(nextModel), defaultValue: "{{model}} isn’t available on this connection. Choose a different connection or change the default model." });
     return problem ? [{ agent, message: problem }] : [];
   });
   const canSave = !saving && !missing && !selectionError && !catalogs.isFetching && !catalogs.error && !loadErrors.length && rows.length === targets.length && !problems.length && changed.length > 0;
   const updateCount = changed.length || agents.length;
   const otherSelected = totalSelected - agents.length;
-  const currentConnections = [...new Set(agents.map(a => bulkConnectionName(agentConnection(a), rows.find(r => r.agent.id === a.id)?.accounts)))];
-  const currentModels = [...new Set(agents.map(a => agentDefaultModel(a) ?? "Harness default"))];
+  const fieldAccounts = rows.find(r => r.agent.id === agents[0].id)?.accounts;
+  const fieldConnection = changeConnection && binding && fieldAccounts ? resolveBulkConnection(binding, fieldAccounts) : undefined;
+  const fieldReportsConnection = Boolean(fieldConnection && !isAiConnectionCompatibleForSelection(fieldConnection, harness, changeModel ? model : undefined));
+  const shownProblems = fieldReportsConnection ? [] : groupBulkProblems(problems.map(p => ({ name: p.agent.name, message: p.message })), targets.length);
+  const currentConnections = [...new Set(agents.map(a => connectionName(agentConnection(a), rows.find(r => r.agent.id === a.id)?.accounts)))];
+  const currentModels = [...new Set(agents.map(a => modelName(agentDefaultModel(a))))];
   const close = () => { if (!savingRef.current) onClose(updatedIds); };
 
   async function save() {
@@ -138,22 +159,22 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
     <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-2">
       <div className="flex flex-wrap gap-2" aria-label={t("roster.bulk.agentsToUpdate.aria", { defaultValue: "Agents to update" })}>{agents.map(a => <span key={a.id} className={agentIdentityChipClass}><AgentIdentityChipContent agent={a} /></span>)}</div>
       {failures && <div role="alert" className="space-y-2 rounded-md border border-destructive/30 p-3 text-sm"><p className="font-medium">{t("roster.bulk.partialFailure", { updated: updatedIds.length, failed: failures.length, defaultValue: "{{updated}} updated · {{failed}} couldn’t be saved" })}</p>{failures.map(f => <p key={f.agent.id} className="text-muted-foreground">{f.agent.name}: {f.message}</p>)}<p className="text-xs text-muted-foreground">{t("roster.bulk.partialFailureHint", { defaultValue: "Retry updates only the remaining agents. Close and reopen to review changed settings." })}</p></div>}
-      <fieldset disabled={saving || failures !== null} className="flex flex-col gap-6 disabled:opacity-60">
-        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeConnection} disabled={!aiProviderForAdapter(harness)} onCheckedChange={value => setChangeConnection(value === true)} aria-label={t("roster.bulk.changeConnection", { defaultValue: "Change connection" })} className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">{t("roster.bulk.changeConnection", { defaultValue: "Change connection" })}</span><span className="block text-xs text-muted-foreground">{currentConnections.length === 1 ? currentConnections[0] : t("roster.bulk.differentConnections", { n: currentConnections.length, defaultValue: "{{n}} different connections" })}{!changeConnection && t("roster.bulk.keepCurrent", { defaultValue: " · Keep current" })}</span></span></label>
-          {changeConnection && <div className="pl-7"><AiConnectionField companyId={companyId} agentId={agents[0].id} agentName={`${agents.length} agents`} adapterType={harness} model={changeModel ? model : undefined} value={binding} readOnly={saving || failures !== null} onChange={value => {
+      <fieldset disabled={saving || failures !== null} className="flex min-w-0 flex-col gap-6 disabled:opacity-60">
+        <section className="min-w-0 space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeConnection} disabled={!aiProviderForAdapter(harness)} onCheckedChange={value => setChangeConnection(value === true)} aria-label={t("roster.bulk.changeConnection", { defaultValue: "Change connection" })} className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">{t("roster.bulk.changeConnection", { defaultValue: "Change connection" })}</span><span className="block text-xs text-muted-foreground">{currentConnections.length === 1 ? currentConnections[0] : t("roster.bulk.differentConnections", { n: currentConnections.length, defaultValue: "{{n}} different connections" })}{!changeConnection && t("roster.bulk.keepCurrent", { defaultValue: " · Keep current" })}</span></span></label>
+          {changeConnection && <div className="min-w-0 pl-7"><AiConnectionField companyId={companyId} agentId={agents[0].id} agentName={`${agents.length} agents`} adapterType={harness} model={changeModel ? model : undefined} value={binding} readOnly={saving || failures !== null} onChange={value => {
             if (value.mode === "router") { setSelectionError(t("roster.bulk.routerError", { defaultValue: "Configure connection pools on each agent’s configuration page." })); return; }
             setSelectionError(""); setBinding(value);
           }} /></div>}
         </section>
-        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label={t("roster.bulk.changeModel", { defaultValue: "Change default model" })} className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">{t("roster.bulk.changeModel", { defaultValue: "Change default model" })}</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? currentModels[0] : t("roster.bulk.differentModels", { n: currentModels.length, defaultValue: "{{n}} different models" })}{!changeModel && t("roster.bulk.keepCurrent", { defaultValue: " · Keep current" })}</span></span></label>
-          {changeModel && <div className="pl-7"><ModelDropdown models={availableModels} value={model} onChange={setModel} open={modelOpen} onOpenChange={setModelOpen} allowDefault={false} required groupByProvider={false} preserveOrder creatable={allowManualModel} /><p className="pt-2 text-xs text-muted-foreground">{allowManualModel ? t("roster.bulk.manualModelHint", { defaultValue: "Choose a suggested model or enter a model ID supported by your harness." }) : t("roster.bulk.availableOnConnections", { scope: changeConnection ? t("roster.bulk.newConnection", { defaultValue: "new connection" }) : t("roster.bulk.currentConnection", { defaultValue: "current connection" }), defaultValue: "Available on every selected agent’s {{scope}}." })}</p></div>}
+        <section className="min-w-0 space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label={t("roster.bulk.changeModel", { defaultValue: "Change default model" })} className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">{t("roster.bulk.changeModel", { defaultValue: "Change default model" })}</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? currentModels[0] : t("roster.bulk.differentModels", { n: currentModels.length, defaultValue: "{{n}} different models" })}{!changeModel && t("roster.bulk.keepCurrent", { defaultValue: " · Keep current" })}</span></span></label>
+          {changeModel && <div className="min-w-0 pl-7"><ModelDropdown models={availableModels} value={model} onChange={setModel} open={modelOpen} onOpenChange={setModelOpen} allowDefault={false} required groupByProvider={false} preserveOrder creatable={allowManualModel} groupModel={modelGroup} /><p className="pt-2 text-xs text-muted-foreground">{allowManualModel ? t("roster.bulk.manualModelHint", { defaultValue: "Choose a suggested model or enter a model ID supported by your harness." }) : t("roster.bulk.availableOnConnections", { scope: changeConnection ? t("roster.bulk.newConnection", { defaultValue: "new connection" }) : t("roster.bulk.currentConnection", { defaultValue: "current connection" }), defaultValue: "Available on every selected agent’s {{scope}}." })}</p></div>}
         </section>
       </fieldset>
       {catalogs.isFetching && <p role="status" className="text-xs text-muted-foreground">{t("roster.bulk.checking", { defaultValue: "Checking connections and models…" })}</p>}
       {(catalogs.error || loadErrors.length > 0) && <div role="alert" className="space-y-2 text-sm text-destructive"><p>{catalogs.error ? describeError(catalogs.error).body : undefined}</p>{loadErrors.map(r => <p key={r.agent.id}>{r.agent.name}: {"error" in r ? r.error : ""}</p>)}<Button variant="outline" size="sm" onClick={() => void catalogs.refetch()}>{t("roster.bulk.retryLoading", { defaultValue: "Retry loading options" })}</Button></div>}
       {selectionError && <p role="alert" className="text-sm text-destructive">{selectionError}</p>}
-      {problems.length > 0 && <div role="alert" className="space-y-2 rounded-md border border-destructive/30 p-3 text-sm">{problems.map(p => <p key={p.agent.id}><span className="font-medium">{p.agent.name}: </span>{p.message}</p>)}{!changeModel && !failures && <Button size="sm" variant="outline" onClick={() => setChangeModel(true)}>Change default model</Button>}</div>}
-      {!missing && changed.length > 0 && <section className="space-y-3" aria-label={t("roster.bulk.changesToApply.aria", { defaultValue: "Changes to apply" })}><h3 className="text-xs font-medium text-muted-foreground">{t("roster.bulk.changesToApply.heading", { defaultValue: "CHANGES TO APPLY" })}</h3><div className="divide-y divide-border">{changed.map(agent => <div key={agent.id} className="space-y-1.5 py-3 text-xs"><p className="text-sm font-medium">{agent.name}</p>{changeConnection && !sameBinding(binding, agentConnection(agent)) && <p className="flex flex-wrap items-center gap-1.5 text-muted-foreground"><span>{bulkConnectionName(agentConnection(agent), rows.find(r => r.agent.id === agent.id)?.accounts)}</span><ArrowRight className="size-3" aria-label={t("roster.bulk.to.aria", { defaultValue: "to" })} /><span className="text-foreground">{bulkConnectionName(binding, rows.find(r => r.agent.id === agent.id)?.accounts)}</span></p>}{changeModel && model !== agentDefaultModel(agent) && <p className="flex flex-wrap items-center gap-1.5 font-mono text-muted-foreground"><span>{agentDefaultModel(agent) ?? t("roster.bulk.harnessDefault", { defaultValue: "Harness default" })}</span><ArrowRight className="size-3" aria-label={t("roster.bulk.to.aria", { defaultValue: "to" })} /><span className="text-foreground">{model}</span></p>}</div>)}</div>{targets.length > changed.length && <p className="text-xs text-muted-foreground">{t("roster.bulk.alreadySet", { n: targets.length - changed.length, defaultValue: "{{n}} already have these settings." })}</p>}</section>}
+      {shownProblems.length > 0 && <div role="alert" className="space-y-2 rounded-md border border-destructive/30 p-3 text-sm">{shownProblems.map(p => <p key={p.message}>{p.names.length > 0 && <span className="font-medium">{p.names.join(", ")}: </span>}{p.message}</p>)}{!changeModel && !failures && <Button size="sm" variant="outline" onClick={() => setChangeModel(true)}>Change default model</Button>}</div>}
+      {!missing && changed.length > 0 && <section className="space-y-3" aria-label={t("roster.bulk.changesToApply.aria", { defaultValue: "Changes to apply" })}><h3 className="text-xs font-medium text-muted-foreground">{t("roster.bulk.changesToApply.heading", { defaultValue: "CHANGES TO APPLY" })}</h3><div className="divide-y divide-border">{changed.map(agent => <div key={agent.id} className="space-y-1.5 py-3 text-xs"><p className="text-sm font-medium">{agent.name}</p>{changeConnection && !sameBinding(binding, agentConnection(agent)) && <p className="flex flex-wrap items-center gap-1.5 text-muted-foreground"><span>{connectionName(agentConnection(agent), rows.find(r => r.agent.id === agent.id)?.accounts)}</span><ArrowRight className="size-3" aria-label={t("roster.bulk.to.aria", { defaultValue: "to" })} /><span className="text-foreground">{connectionName(binding, rows.find(r => r.agent.id === agent.id)?.accounts)}</span></p>}{changeModel && model !== agentDefaultModel(agent) && <p className="flex flex-wrap items-center gap-1.5 text-muted-foreground"><span title={agentDefaultModel(agent) ?? undefined}>{modelName(agentDefaultModel(agent))}</span><ArrowRight className="size-3" aria-label={t("roster.bulk.to.aria", { defaultValue: "to" })} /><span className="text-foreground" title={model}>{modelName(model)}</span></p>}</div>)}</div>{targets.length > changed.length && <p className="text-xs text-muted-foreground">{t("roster.bulk.alreadySet", { n: targets.length - changed.length, defaultValue: "{{n}} already have these settings." })}</p>}</section>}
       {!missing && !changed.length && <p className="text-sm text-muted-foreground">{t("roster.bulk.allAlreadySet", { defaultValue: "All selected agents already have these settings." })}</p>}
       <p className="text-xs text-muted-foreground">{t("roster.bulk.appliesNote", { defaultValue: "Applies to future runs. Running work keeps its current settings. Task-specific model overrides stay in place. A model change may start a fresh session; existing sessions may retain their connection until reset." })}</p>
     </div>

@@ -16,6 +16,7 @@ const {
   syncDirectoryToSsh,
   runSshCommand,
   startAdapterExecutionTargetPaperclipBridge,
+  prepareAdapterExecutionTargetRuntimeSpy,
 } = vi.hoisted(() => ({
   executeAcp: vi.fn(async (_ctx?: unknown) => ({ exitCode: 0, signal: null, timedOut: false, resultJson: { engine: "acp" } })),
   runChildProcess: vi.fn(async (_runId: string, _command: string, args: string[]): Promise<RunProcessResult> => ({
@@ -47,6 +48,7 @@ const {
     },
     stop: async () => {},
   })),
+  prepareAdapterExecutionTargetRuntimeSpy: vi.fn(),
 }));
 
 vi.mock("./acp.js", async (importOriginal) => {
@@ -85,6 +87,28 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   );
   return {
     ...actual,
+    prepareAdapterExecutionTargetRuntime: async (
+      ...args: Parameters<typeof actual.prepareAdapterExecutionTargetRuntime>
+    ) => {
+      prepareAdapterExecutionTargetRuntimeSpy(...args);
+      const [input] = args;
+      if (input.target?.kind === "remote" && input.target.transport === "sandbox") {
+        return {
+          target: input.target,
+          workspaceRemoteDir: input.target.remoteCwd,
+          runtimeRootDir: "/remote/.paperclip-runtime/claude",
+          assetDirs: {
+            skills: "/remote/.paperclip-runtime/claude/skills",
+            "mcp-config": "/remote/.paperclip-runtime/claude/mcp-config",
+          },
+          additionalSourceDirs: {},
+          additionalSourceFailures: [],
+          workspaceSyncSnapshot: null,
+          restoreWorkspace: async () => {},
+        };
+      }
+      return actual.prepareAdapterExecutionTargetRuntime(...args);
+    },
     startAdapterExecutionTargetPaperclipBridge,
   };
 });
@@ -121,8 +145,10 @@ describe("claude remote execution", () => {
     };
   }
 
-  it.each([undefined, "acp"])("admits managed SSH ACP through the public execution entry (engine=%s)", async engine => {
+  it.each([undefined, "acp"].flatMap(engine => (["copy", "in_place"] as const).map(mode => ({ engine, mode }))))(
+    "admits managed SSH ACP through the public execution entry (engine=$engine, workspace=$mode)", async ({ engine, mode }) => {
     const ctx = managedSshAcpContext(engine);
+    ctx.executionTarget.workspaceRealization.mode = mode;
     const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/server-utils")>("@paperclipai/adapter-utils/server-utils");
     const bin = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-client-probe-"));
     cleanupDirs.push(bin);
@@ -150,13 +176,12 @@ describe("claude remote execution", () => {
     }
   });
 
-  it.each(["host auth", "legacy auth", "missing account", "in-place", "confinement", "missing SSH client"])("rejects unsupported SSH ACP at the public execution entry: %s", async reason => {
+  it.each(["host auth", "legacy auth", "missing account", "confinement", "missing SSH client"])("rejects unsupported SSH ACP at the public execution entry: %s", async reason => {
     const ctx = managedSshAcpContext("acp");
     const originalResolve = ensureCommandResolvable.getMockImplementation()!;
     if (reason === "host auth") ctx.executionTarget.spec.useHostAuth = true;
     if (reason === "legacy auth") ctx.executionTarget.spec.useHostAuth = undefined;
     if (reason === "missing account") delete ctx.config.managedAiConnection;
-    if (reason === "in-place") ctx.executionTarget.workspaceRealization.mode = "in_place";
     if (reason === "confinement") ctx.config.filesystemScope = "workspace";
     const previousPath = process.env.PATH;
     if (reason === "missing SSH client") {
@@ -268,12 +293,16 @@ describe("claude remote execution", () => {
     }
   });
 
-  it("uses the agent's subscription in a private SSH home without reading the SSH user's Claude login", async () => {
+  it.each(["copy", "in_place"] as const)("uses the agent's subscription in a private SSH home without reading the SSH user's Claude login (workspace=%s)", async mode => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-selected-ssh-"));
     cleanupDirs.push(rootDir);
-    const workspaceDir = path.join(rootDir, "workspace");
+    const remoteMount = path.join(rootDir, "remote-filesystem");
+    const workspaceDir = mode === "in_place" ? path.join(remoteMount, "workspace") : path.join(rootDir, "workspace");
     const providerHome = path.join(rootDir, "selected-provider");
-    await mkdir(workspaceDir);await mkdir(providerHome);
+    if (mode === "in_place") await writeFile(remoteMount, "The SSH workspace is not a local directory.");
+    else await mkdir(workspaceDir);
+    await mkdir(providerHome);
+    const remoteCwd = mode === "in_place" ? workspaceDir : "/remote/workspace";
     const logs: string[] = [];
     await execute({
       runId: "selected-subscription", agent: { id: "agent-1", companyId: "company-1", name: "Configured agent", adapterType: "claude_local", adapterConfig: {} },
@@ -281,16 +310,26 @@ describe("claude remote execution", () => {
       config: { engine: "cli", command: "claude", managedAiConnection: { provider: "anthropic", method: "subscription", identity: "selected-account" },
         env: { HOME: rootDir, CLAUDE_CONFIG_DIR: providerHome, CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", ANTHROPIC_API_KEY: "" } },
       context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
-      executionTransport: { remoteExecution: { useHostAuth: false, host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/remote/workspace", remoteCwd: "/remote/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: false } },
+      executionTarget: { kind: "remote", transport: "ssh", remoteCwd,
+        spec: { useHostAuth: false, host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: remoteCwd, remoteCwd, privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+        workspaceRealization: { mode, authoritativeRoot: remoteCwd, pathAliases: [], outboundRestorePaths: [] } },
       onLog: async (_stream, chunk) => { logs.push(chunk); },
     });
     expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({ localDir: providerHome, remoteDir: "/tmp/paperclip-ssh-runtime.claude/config-seed" }));
-    const providerCall = runChildProcess.mock.calls.find(call => call[2].includes("--print")) as unknown as [string, string, string[], { env: Record<string, string> }];
-    expect(providerCall[3].env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", CLAUDE_CONFIG_DIR: "/tmp/paperclip-ssh-runtime.claude/config", HOME: "/tmp/paperclip-ssh-runtime.claude", ANTHROPIC_API_KEY: "" });
+    const providerCall = runChildProcess.mock.calls.find(call => call[2].includes("--print")) as unknown as [string, string, string[], { env: Record<string, string>; cwd: string }];
+    expect(providerCall[3].env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: "selected-agent-token", HOME: "/tmp/paperclip-ssh-runtime.claude", ANTHROPIC_API_KEY: "" });
+    if (mode === "copy") expect(providerCall[3].env.CLAUDE_CONFIG_DIR).toBe("/tmp/paperclip-ssh-runtime.claude/config");
+    else expect(path.posix.relative(remoteCwd, providerCall[3].env.CLAUDE_CONFIG_DIR!)).toMatch(/^\.paperclip-runtime\/claude\/conversations\/[a-f0-9]+\/[a-f0-9]+$/);
     const materialize = runSshCommand.mock.calls.find(call => call[1].includes("config-seed"));
     expect(materialize?.[1]).not.toContain(".claude/\u0024{file}");
     expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/paperclip-ssh-runtime.claude'", expect.anything());
     expect(logs.join("")).not.toContain("selected-agent-token");
+    if (mode === "in_place") {
+      expect(providerCall[3].cwd).toBe(remoteCwd);
+      expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+      expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+      expect(await readFile(remoteMount, "utf8")).toBe("The SSH workspace is not a local directory.");
+    }
   });
 
   it("removes the selected account's SSH home when Claude setup fails before launch", async () => {
@@ -744,6 +783,7 @@ describe("claude remote execution", () => {
       ["claude-fable-5-1", "2.1.251", "2.1.247"],
       ["claude-opus-5-5", "2.1.280", "2.1.279"],
       ["claude-sonnet-5-5", "2.1.284", "2.1.283"],
+      ["claude-haiku-5-5", "2.1.293", "2.1.292"],
     ])("rejects %s before launch below CLI %s", async (model, minimumVersion, detectedVersion) => {
       runChildProcess.mockResolvedValueOnce({
         exitCode: 0,
@@ -857,6 +897,132 @@ describe("claude remote execution", () => {
     expect(retry).not.toContain("## Compact assignment");
     expect(retry.indexOf("comment-first")).toBeLessThan(retry.indexOf("comment-second"));
     expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
+  });
+
+  it("keeps the host authToken out of remote CLI setup commands and hands Claude only the bridge token", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-token-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const hostSecret = "pcp_host_jwt_super_secret_token";
+
+    await execute({
+      runId: "run-remote-token-isolation",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      authToken: hostSecret,
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledWith(
+      expect.objectContaining({ hostApiToken: hostSecret }),
+    );
+    for (const sshCall of runSshCommand.mock.calls) {
+      expect(JSON.stringify(sshCall)).not.toContain(hostSecret);
+    }
+    for (const childCall of runChildProcess.mock.calls) {
+      expect(JSON.stringify(childCall)).not.toContain(hostSecret);
+    }
+    const mainCall = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as
+      | [string, string, string[], { env: Record<string, string> }]
+      | undefined;
+    expect(mainCall?.[3].env.PAPERCLIP_API_KEY).toBe("bridge-token");
+  });
+
+  it("omits the raw host authToken and project-tools entry from staged mcp-config.json on remote sandbox targets while preserving scoped gateways", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-sandbox-mcp-"));
+    cleanupDirs.push(rootDir);
+    vi.stubEnv("PAPERCLIP_HOME", rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const hostSecret = "pcp_host_jwt_48h_sandbox_secret";
+    const sandboxRunnerExecute = vi.fn(async (input: { command: string; args?: string[] }): Promise<RunProcessResult> => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: input.args?.includes("--version")
+        ? "2.1.284 (Claude Code)\n"
+        : [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sandbox-1", model: "claude-sonnet" }),
+            JSON.stringify({ type: "result", session_id: "claude-sandbox-1", result: "ok", usage: { input_tokens: 1, cache_read_input_tokens: 0, output_tokens: 1 } }),
+          ].join("\n"),
+      stderr: "",
+      pid: 456,
+      startedAt: new Date().toISOString(),
+    }));
+
+    const result = await execute({
+      runId: "run-sandbox-mcp-isolation",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Sandbox", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      authToken: hostSecret,
+      executionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "test-sandbox",
+        remoteCwd: "/remote/workspace",
+        runner: { execute: sandboxRunnerExecute },
+      },
+      runtimeMcp: {
+        getServers: () => [
+          {
+            name: "Paperclip projects",
+            url: "https://paperclip.test/api/mcp/project-tools",
+            token: hostSecret,
+            connectionId: "paperclip-project-tools",
+          },
+          {
+            name: "Paperclip tools",
+            url: "https://paperclip.test/api/mcp/gateways/gw-1",
+            token: "scoped-gateway-token",
+            connectionId: "gw-1",
+          },
+        ],
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(prepareAdapterExecutionTargetRuntimeSpy).toHaveBeenCalled();
+    const prepInput = prepareAdapterExecutionTargetRuntimeSpy.mock.calls[0]?.[0] as {
+      assets?: Array<{ key: string; localDir: string }>;
+    };
+    const mcpAsset = prepInput.assets?.find((asset) => asset.key === "mcp-config");
+    expect(mcpAsset?.localDir).toBeTruthy();
+    const stagedFiles = await readdir(mcpAsset!.localDir);
+    expect(stagedFiles.length).toBeGreaterThan(0);
+    const stagedRaw = await readFile(path.join(mcpAsset!.localDir, stagedFiles[0]!), "utf8");
+    expect(stagedRaw).not.toContain(hostSecret);
+    expect(stagedRaw).not.toContain("Paperclip projects");
+    expect(stagedRaw).not.toContain("/api/mcp/project-tools");
+    const stagedJson = JSON.parse(stagedRaw) as {
+      mcpServers: Record<string, { url: string; headers?: Record<string, string> }>;
+    };
+    expect(stagedJson.mcpServers["Paperclip tools"]).toEqual(
+      expect.objectContaining({
+        url: "https://paperclip.test/api/mcp/gateways/gw-1",
+        headers: expect.objectContaining({ Authorization: "Bearer scoped-gateway-token" }),
+      }),
+    );
+    for (const call of sandboxRunnerExecute.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain(hostSecret);
+    }
   });
 
 });

@@ -10,10 +10,9 @@ only in its existing encrypted secret system.
 **GitHub** connects an account for repository tools, Git, and `gh`, and opens
 Access → Connect directly. **GitHub Code Review Bot** connects one agent to a
 GitHub App for pull-request reviews and mentions, and opens Choose agent directly.
-The bot entry follows **Settings → Experimental → GitHub review bots**
-(`enableGitHubReviewBots`), which defaults to off. It is independent of Chat
-connectors: enabling one does not enable the other. Turning off the GitHub
-setting hides setup and management; existing bots keep running.
+It is available by default in Connectors and does not require turning on
+**Chat connectors** or any experimental setting. The legacy
+`enableGitHubReviewBots` key is kept for compatibility only and is always on.
 
 Both entries reuse the existing GitHub integrations. Bot endpoints retain the
 `github` provider identity and existing setup, reconnect, and management URLs;
@@ -331,13 +330,17 @@ catalog on the task's next run. Both conversation mappings remain available for
 authorized follow-up replies.
 
 The main PR conversation shares one App-owned comment across pushes, mentions,
-and repeat reviews. A new request updates that comment to **Review queued…**;
-agent progress and the final assessment update the same comment. Its identity
-survives restarts and reconnects. Existing request comments can be adopted without
-creating another main comment. Issue conversations and inline-review threads
-retain one editable response per request. Description mentions and automatic
-tasks also receive an acknowledgement. No new eyes
-reaction is added; cleanup still handles receipts created by older versions.
+and repeat reviews. Paperclip does not post a placeholder **Working on this…**
+or **Review queued…** comment when work starts: automatic PR reviews report
+live progress on the GitHub check run (using `in_progress` immediately on
+admission, with an optional per-bot check name defaulting to **Paperclip
+Review**), and comment mentions are acknowledged with an `eyes` reaction that
+is removed once the bot responds. The first comment is posted when the agent
+publishes its assessment or reply (or a terminal status notice if execution
+stops without publishing), and repeat reviews update that same main PR comment.
+Its identity survives restarts and reconnects. Existing request comments can be
+adopted without creating another main comment. Issue conversations and
+inline-review threads retain one editable response per request.
 
 The agent's `update_comment` tool edits the current request's working comment.
 It takes a body and a stable idempotency key, with no caller-selected comment ID

@@ -247,6 +247,20 @@ Keep that key with database backups, and share the signing key or master key
 across processes serving the same instance. Approvals fail closed if valid key
 material cannot be loaded; rotating it can invalidate approvals and retry matching.
 
+### AI connection API-key verification endpoints
+
+When someone saves an AI connection API key, the server verifies the key against
+the provider's official endpoint. In a network that cannot reach an official
+host, set `PAPERCLIP_AI_API_KEY_PROBE_ENDPOINTS` on the server process to a JSON
+map of provider to alternative HTTPS URL, for example:
+
+```json
+{"deepseek": "https://deepseek.example.cn/v1/models", "moonshot": "https://moonshot.example.cn/v1/models"}
+```
+
+Unknown providers and non-HTTPS values are ignored with a server warning. Keys
+are never sent to a URL taken from the request.
+
 ### Untrusted PR review
 
 Isolated container for reviewing untrusted pull requests with Codex or Claude, without exposing your host machine. See `doc/UNTRUSTED-PR-REVIEW.md` for the full workflow.

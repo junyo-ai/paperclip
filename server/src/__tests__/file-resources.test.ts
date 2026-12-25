@@ -27,6 +27,7 @@ import {
   type WorkspaceFileResourceService,
 } from "../routes/file-resources.js";
 import {
+  WORKSPACE_FILE_HTML_MAX_BYTES,
   WORKSPACE_FILE_TEXT_MAX_BYTES,
   workspaceFileResourceService,
   type PreparedWorkspaceFileDownload,
@@ -240,6 +241,54 @@ describeEmbeddedPostgres("workspace file resources", () => {
     await request(app).get(`/api/issues/${graph.issueId}/file-resources/content`).query({ projectId: graph.targetProjectId, workspaceId: graph.targetProjectWorkspaceId, path: "secret.txt" }).expect(404);
   });
 
+  it("accepts issue identifiers and returns 404 for unknown or malformed issue ids", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    await fs.writeFile(path.join(projectRoot, "notes.txt"), "IDENTIFIER_OK", "utf8");
+    const [company] = await db.select().from(companies).where(eq(companies.id, graph.companyId));
+    const identifier = `${company!.issuePrefix}-1`;
+    await db.update(issues).set({ issueNumber: 1, identifier }).where(eq(issues.id, graph.issueId));
+    const app = createApp(db, { type: "board", userId: "board-user", companyIds: [graph.companyId], source: "session", isInstanceAdmin: false });
+
+    for (const ref of [identifier, identifier.toLowerCase()]) {
+      const content = await request(app).get(`/api/issues/${ref}/file-resources/content`).query({ workspace: "project", path: "notes.txt" }).expect(200);
+      expect(content.body.content.data).toBe("IDENTIFIER_OK");
+      await request(app).get(`/api/issues/${ref}/file-resources/list`).query({ workspace: "project" }).expect(200);
+    }
+
+    await db.update(issues).set({ visibility: "private", responsibleUserId: "owner" }).where(eq(issues.id, graph.issueId));
+    await request(app).get(`/api/issues/${identifier}/file-resources/content`).query({ workspace: "project", path: "notes.txt" }).expect(404);
+
+    for (const ref of [`${company!.issuePrefix}-999999`, "not-a-uuid"]) {
+      await request(app).get(`/api/issues/${ref}/file-resources/content`).query({ workspace: "project", path: "notes.txt" }).expect(404);
+      await request(app).get(`/api/issues/${ref}/file-resources/list`).query({ workspace: "project" }).expect(404);
+      await request(app).post(`/api/issues/${ref}/file-resources/availability`).send({ queries: [{ workspace: "project", path: "notes.txt" }] }).expect(404);
+    }
+  });
+
+  it("does not record the issue UUID behind an identifier when an agent is denied", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    const [otherCompany] = await db.select().from(companies).where(eq(companies.id, graph.otherCompanyId));
+    const otherIssueId = crypto.randomUUID();
+    const identifier = `${otherCompany!.issuePrefix}-7`;
+    await db.insert(issues).values({ id: otherIssueId, companyId: graph.otherCompanyId, title: "Other company issue", issueNumber: 7, identifier });
+    const agentId = crypto.randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId: graph.companyId, name: "Identifier probe agent", role: "engineer", adapterType: "process", adapterConfig: {} });
+    const agentApp = createApp(db, { type: "agent", agentId, companyId: graph.companyId, source: "agent_key" });
+
+    await request(agentApp).get(`/api/issues/${identifier}/file-resources/content`).query({ workspace: "project", path: "notes.txt" }).expect(403);
+    await request(agentApp).get(`/api/issues/${identifier}/file-resources/resolve`).query({ workspace: "project", path: "notes.txt" }).expect(403);
+    await request(agentApp).get(`/api/issues/${identifier}/file-resources/list`).query({ workspace: "project" }).expect(403);
+    await request(agentApp).post(`/api/issues/${identifier}/file-resources/availability`).send({ queries: [{ workspace: "project", path: "notes.txt" }] }).expect(403);
+
+    const denials = await db.select().from(activityLog).where(eq(activityLog.companyId, graph.companyId));
+    const fileDenials = denials.filter((row) => row.action.startsWith("issue.file_resource_") && row.action.endsWith("_denied"));
+    expect(fileDenials).toHaveLength(4);
+    expect(fileDenials.every((row) => row.entityId === identifier)).toBe(true);
+    expect(JSON.stringify(denials)).not.toContain(otherIssueId);
+  });
+
   it("resolves and reads a project file without exposing absolute paths", async () => {
     const { root, projectRoot, executionRoot } = await makeWorkspace();
     const graph = await seedGraph(db, { projectRoot, executionRoot });
@@ -311,6 +360,39 @@ describeEmbeddedPostgres("workspace file resources", () => {
     expect(downloaded.status).toBe(200);
     expect(downloaded.headers["content-disposition"]).toBe('attachment; filename="archive.bin"');
     expect(downloaded.headers["x-content-type-options"]).toBe("nosniff");
+    expect(Buffer.compare(downloaded.body as Buffer, bytes)).toBe(0);
+  });
+
+  it("downloads workspace files whose names are not Latin-1", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    const filename = "Screenshot 10.32.55 PM ロゴ.bin";
+    const bytes = Buffer.from([0, 1, 2, 3]);
+    await fs.writeFile(path.join(projectRoot, filename), bytes);
+
+    const app = createApp(db, {
+      type: "board",
+      userId: "board-user",
+      companyIds: [graph.companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    const downloaded = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: filename, download: "1" })
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+        res.on("end", () => callback(null, Buffer.concat(chunks)));
+      });
+
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.headers["content-type"]).toBe("application/octet-stream");
+    expect(downloaded.headers["content-disposition"]).toBe(
+      `attachment; filename="Screenshot 10.32.55?PM ??.bin"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    );
     expect(Buffer.compare(downloaded.body as Buffer, bytes)).toBe(0);
   });
 
@@ -1337,6 +1419,66 @@ describeEmbeddedPostgres("workspace file resources", () => {
     expect(downloaded.headers["content-disposition"]).toBe('attachment; filename="index.html"');
   });
 
+  it("allows HTML workspace previews up to WORKSPACE_FILE_HTML_MAX_BYTES while capping plain text at 512 KiB", async () => {
+    const { projectRoot, executionRoot } = await makeWorkspace();
+    const graph = await seedGraph(db, { projectRoot, executionRoot });
+    const largeHtml = `<!doctype html><body>${"a".repeat(WORKSPACE_FILE_TEXT_MAX_BYTES + 1024)}</body>`;
+    await fs.writeFile(path.join(projectRoot, "gallery.html"), largeHtml, "utf8");
+    await fs.writeFile(
+      path.join(projectRoot, "oversized.html"),
+      Buffer.alloc(WORKSPACE_FILE_HTML_MAX_BYTES + 1, "a"),
+    );
+
+    const app = createApp(db, {
+      type: "board",
+      userId: "board-user",
+      companyIds: [graph.companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    });
+
+    const listRes = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/list`)
+      .query({ workspace: "project" });
+    expect(listRes.status).toBe(200);
+    const items = listRes.body.items as Array<{ relativePath: string; capabilities: { preview: boolean } }>;
+    expect(items.find((item) => item.relativePath === "gallery.html")?.capabilities.preview).toBe(true);
+    expect(items.find((item) => item.relativePath === "oversized.html")?.capabilities.preview).toBe(false);
+
+    const resolvedLarge = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/resolve`)
+      .query({ workspace: "project", path: "gallery.html" });
+    expect(resolvedLarge.status).toBe(200);
+    expect(resolvedLarge.body).toMatchObject({
+      contentType: "text/html",
+      previewKind: "text",
+      denialReason: null,
+      capabilities: { preview: true },
+    });
+
+    const contentLarge = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: "gallery.html" });
+    expect(contentLarge.status).toBe(200);
+    expect(contentLarge.body.content.encoding).toBe("utf8");
+    expect(contentLarge.body.content.data.length).toBe(largeHtml.length);
+
+    const resolvedOversized = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/resolve`)
+      .query({ workspace: "project", path: "oversized.html" });
+    expect(resolvedOversized.status).toBe(200);
+    expect(resolvedOversized.body).toMatchObject({
+      denialReason: "too_large",
+      capabilities: { preview: false },
+    });
+
+    const contentOversized = await request(app)
+      .get(`/api/issues/${graph.issueId}/file-resources/content`)
+      .query({ workspace: "project", path: "oversized.html" });
+    expect(contentOversized.status).toBe(422);
+    expect(contentOversized.body.code).toBe("too_large");
+  });
+
   it("rejects remote workspaces without fetching provider resources", async () => {
     const { projectRoot } = await makeWorkspace();
     const graph = await seedGraph(db, {
@@ -1483,6 +1625,7 @@ describeEmbeddedPostgres("workspace file resources", () => {
       slowResolveStarted = resolve;
     });
     const resolveLimitedService: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId: graph.companyId })),
       availability: vi.fn(async () => {
         throw new Error("not used");
@@ -1547,6 +1690,7 @@ describeEmbeddedPostgres("workspace file resources", () => {
       slowContentStarted = resolve;
     });
     const contentLimitedService: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId: graph.companyId })),
       availability: vi.fn(async () => {
         throw new Error("not used");
@@ -1623,6 +1767,7 @@ describeEmbeddedPostgres("workspace file resources", () => {
       slowDownloadStarted = resolve;
     });
     const service: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId: graph.companyId })),
       availability: vi.fn(async () => {
         throw new Error("not used");
@@ -1712,6 +1857,7 @@ describeEmbeddedPostgres("workspace file resources", () => {
       slowListStarted = resolve;
     });
     const service: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId: graph.companyId })),
       availability: vi.fn(async () => {
         throw new Error("not used");
@@ -1993,6 +2139,7 @@ describeEmbeddedPostgres("file resource route guards", () => {
       slowReadStarted = resolve;
     });
     const service: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId })),
       availability: vi.fn(async () => {
         throw new Error("not used");
@@ -2066,6 +2213,7 @@ describeEmbeddedPostgres("file resource route guards", () => {
       slowAvailabilityStarted = resolve;
     });
     const service: WorkspaceFileResourceService = {
+      resolveIssueId: vi.fn(async (issueId: string) => issueId),
       getIssue: vi.fn(async () => ({ companyId })),
       availability: vi.fn(async (): Promise<WorkspaceFileAvailabilityResponse> => {
         slowAvailabilityStarted?.();

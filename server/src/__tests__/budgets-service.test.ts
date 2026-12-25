@@ -16,7 +16,7 @@ import {
   nativeRunFinalizations,
   projects,
 } from "@paperclipai/db";
-import { budgetService, deliverBudgetEnforcement, hasPendingBudgetEnforcement } from "../services/budgets.ts";
+import { budgetService, deliverBudgetEnforcement, hasPendingBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.ts";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -27,6 +27,7 @@ const mockLogActivity = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/activity-log.js", () => ({
   logActivity: mockLogActivity,
+  persistActivity: vi.fn(async () => ({ activity: null, publication: null })),
 }));
 
 // Budget behavior is exercised against PostgreSQL below and in
@@ -169,8 +170,8 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
         await Promise.race([lockAcquired, writer]);
         await reader.execute(sql`set lock_timeout = '500ms'`);
         if (state === "recovering run") {
-          await expect(budgetService(reader).getInvocationBlock(companyId, agentId, { projectId }))
-            .rejects.toMatchObject({ cause: { code: "55P03" } });
+          // Invariant 3: a recovering run's accounting never gates admission.
+          await expect(budgetService(reader).getInvocationBlock(companyId, agentId, { projectId })).resolves.toBeNull();
         } else {
           const block = await budgetService(reader).getInvocationBlock(companyId, agentId, { projectId });
           if (state === "manual company pause") {
@@ -189,7 +190,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
           }
           if (state === "no policy") {
             await expect(budgetService(reader).evaluateAdmission(companyId, agentId, { projectId }))
-              .rejects.toMatchObject({ cause: { code: "55P03" } });
+              .resolves.toMatchObject({ block: null, policies: [], observations: [] });
           }
         }
       } finally {
@@ -199,9 +200,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       }
       if (state === "recovering run") {
         const cancelWorkForScope = vi.fn();
-        expect(await budgetService(db, { cancelWorkForScope }).getInvocationBlock(companyId, agentId, { projectId }))
-          .toMatchObject({ scopeType: "company", scopeId: companyId,
-            reason: "New work must wait while a native run recovers its unfinished accounting." });
+        expect(await budgetService(db, { cancelWorkForScope }).getInvocationBlock(companyId, agentId, { projectId })).toBeNull();
         expect(cancelWorkForScope).not.toHaveBeenCalled();
         expect((await db.select().from(companies).where(eq(companies.id, companyId)))[0])
           .toMatchObject({ status: "active", pauseReason: null });
@@ -222,6 +221,12 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await db.update(agents).set({ status: "paused", lifecycleState: "paused", pauseReason: "budget", pausedAt: new Date(), lifecycleHolds: ["budget"] })
       .where(eq(agents.id, agentId));
 
+    // A budget hold with no reached hard stop is stale. Budget admission does
+    // not wait for its reconciliation (invariant 3); the paused agent itself is
+    // an explicit pause that agent invokability refuses until the worker lifts it.
+    expect(await budgetService(db).getInvocationBlock(companyId, agentId)).toBeNull();
+    await budgetService(db).evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
     expect(await budgetService(db).getInvocationBlock(companyId, agentId)).toBeNull();
     expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({
       lifecycleState: "resuming", pauseReason: null, lifecycleHolds: [],
@@ -237,6 +242,8 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       thresholdType, amountLimit: 100, amountObserved: 100 }).returning();
 
     expect(await budgetService(db).getInvocationBlock(companyId, agentId)).toBeNull();
+    await budgetService(db).evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
     expect((await db.select().from(budgetIncidents).where(eq(budgetIncidents.id, incident.id)))[0])
       .toMatchObject({ status: "resolved", resolvedAt: expect.any(Date) });
   });
@@ -248,6 +255,25 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await expect(service.getInvocationBlock(own.companyId, other.agentId)).rejects.toThrow("Budget scope not found");
     await expect(service.getInvocationBlock(own.companyId, own.agentId, { projectId: other.projectId }))
       .rejects.toThrow("Budget scope not found");
+  });
+
+  it("decides admission from retained company and agent rows like a fresh read", async () => {
+    const own = await createBudgetFixture();
+    const other = await createBudgetFixture();
+    const service = budgetService(db);
+    const retained = async (companyId: string, agentId: string) => {
+      const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      return { company: { ...company!, companyId: company!.id }, agent: agent! };
+    };
+    await db.update(companies).set({ status: "paused", pauseReason: "manual", pausedAt: new Date() }).where(eq(companies.id, own.companyId));
+    const fresh = await service.getInvocationBlock(own.companyId, own.agentId);
+    expect(fresh).toMatchObject({ scopeType: "company", cause: "company_paused" });
+    expect(await service.getInvocationBlock(own.companyId, own.agentId,
+      { retainedScopeRows: await retained(own.companyId, own.agentId) })).toEqual(fresh);
+    // A retained row for another company's agent is ignored, so the boundary still refuses.
+    await expect(service.getInvocationBlock(own.companyId, other.agentId,
+      { retainedScopeRows: await retained(own.companyId, other.agentId) })).rejects.toThrow("Budget scope not found");
   });
 
   it("raises one soft incident per window before hard-stopping and preserving safe local audit details", async () => {
@@ -273,6 +299,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     const softEvent = await insertCostEvent({ companyId, agentId, costCents: 80 });
     await service.evaluateCostEvent(softEvent);
     await service.evaluateCostEvent(softEvent);
+    await flushBudgetEvaluationWork(db, { companyId });
 
     let incidentRows = await db
       .select()
@@ -298,6 +325,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     const hardEvent = await insertCostEvent({ companyId, agentId, costCents: 25 });
     await service.evaluateCostEvent(hardEvent);
     await service.evaluateCostEvent(hardEvent);
+    await flushBudgetEvaluationWork(db, { companyId });
 
     incidentRows = await db
       .select()
@@ -338,6 +366,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       scopeType: "agent",
       scopeId: agentId,
       scopeName: "Budget Agent SECRET_TOKEN_SHOULD_NOT_LEAK",
+      cause: "budget_exhausted",
       reason: "Agent is paused because its budget hard-stop was reached.",
     });
 
@@ -387,12 +416,14 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     expect(await service.getInvocationBlock(companyId, agentId)).toMatchObject({
       scopeType: "company",
       scopeId: companyId,
+      cause: "company_paused",
       reason: "Budget pause requires a policy or an explicit operator resume.",
     });
     await db.update(companies).set({ pauseReason: null }).where(eq(companies.id, companyId));
     expect(await service.getInvocationBlock(companyId, agentId)).toMatchObject({
       scopeType: "company",
       scopeId: companyId,
+      cause: "company_paused",
       reason: "Company is paused and cannot start new work.",
     });
   });
@@ -411,6 +442,8 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       const service = budgetService(db);
       const blocks = await Promise.all(Array.from({ length: 4 }, () => service.getInvocationBlock(companyId, agentId, { projectId })));
       expect(blocks.every(block => block?.scopeType === "project" && block.scopeId === projectId)).toBe(true);
+      await service.evaluateAffectedScopes(companyId, agentId, projectId);
+      await flushBudgetEvaluationWork(db, { companyId });
       const [paused] = await db.select().from(projects).where(eq(projects.id, projectId));
       expect(paused).toMatchObject({ pauseReason: alreadyPaused ? "manual" : "budget", pausedAt: alreadyPaused ? pausedAt : expect.any(Date) });
       expect(dispatch).toHaveBeenCalledTimes(alreadyPaused ? 0 : 1);
@@ -442,6 +475,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     const event = await insertCostEvent({ companyId, agentId, projectId, costCents: 125 });
     await service.evaluateCostEvent(event);
     await service.evaluateCostEvent(event);
+    await flushBudgetEvaluationWork(db, { companyId });
 
     const incidentRows = await db
       .select()
@@ -498,6 +532,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       scopeType: "project",
       scopeId: projectId,
       scopeName: "Budget Project",
+      cause: "budget_exhausted",
       reason: "Project cannot start work because its budget hard-stop is still exceeded.",
     });
 
@@ -539,6 +574,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await service.upsertPolicy(companyId, { scopeType: "project", scopeId: projectId,
       amount: 100, windowKind: "lifetime" }, "board");
     await service.evaluateCostEvent(await insertCostEvent({ companyId, agentId, projectId, costCents: 125 }));
+    await flushBudgetEvaluationWork(db, { companyId });
     expect(await hasPendingBudgetEnforcement(db)).toBe(true);
     expect(cancelWorkForScope).not.toHaveBeenCalled();
     await service.upsertPolicy(companyId, { scopeType: "project", scopeId: projectId,
@@ -556,6 +592,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       amount: 100, windowKind: "lifetime" }, "board");
     const event = await insertCostEvent({ companyId, agentId, projectId, costCents: 125 });
     await service.evaluateCostEvent(event);
+    await flushBudgetEvaluationWork(db, { companyId });
     const cancelWorkForScope = vi.fn().mockRejectedValueOnce(new Error("Controlled stop delivery failure")).mockResolvedValue(undefined);
     await deliverBudgetEnforcement(db, { cancelWorkForScope }, companyId);
     expect(await hasPendingBudgetEnforcement(db)).toBe(true);

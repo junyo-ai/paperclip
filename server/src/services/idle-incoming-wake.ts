@@ -1,3 +1,10 @@
+import { readPhotonIdleIncomingProof } from "./chat-channels/imessage-photon/idle-incoming.js";
+import { idleChatHistoryChecksForOwner } from "./chat-channels/idle-history-proof.js";
+import { readSlackIdleIncomingProof, slackHasRegisteredOptionsAtCurrentBuild } from "./chat-channels/slack/idle-incoming.js";
+import { readIdleMcpSleepProof, type IdleMcpSleepProof } from "./public-mcp/idle-sleep-proof.js";
+import type { IdleMcpBrokerIdentitySnapshot } from "./public-mcp/idle-wake-proof.js";
+import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
+import { idleExternalAgentIncomingWorkQuery } from "../modules/external-agents/index.js";
 import { apiWakeFingerprint, createApiWakeAdmission, type ApiWakeAdmission } from "./idle-api-wake-admission.js";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -13,12 +20,54 @@ import type {
   VerifiedIdleCapabilities,
 } from "./idle-incoming-wake-capability.js";
 import { githubConnectionEventBindings } from "./github-connection-events.js";
-import { paperclipCloudConnectorConfigFromEnv } from "./paperclip-cloud-connector.js";
+import type { CloudStackEnvironment } from "./cloud-stack-jws.js";
+import type { WebhookBrokerIdentity } from "./webhook-broker-identity.js";
 import { hasConnectionEventWakeReceiver } from "./connection-event-wake.js";
+import {
+  WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY,
+  WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY,
+} from "./webhook-broker-event-auth.js";
+
+const VALID_BROKER_ENVIRONMENTS = new Set<CloudStackEnvironment>([
+  "development",
+  "test",
+  "staging",
+  "production",
+]);
+
+function readHostWebhookBrokerIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+): WebhookBrokerIdentity | undefined {
+  const instanceId =
+    env[WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]?.trim()
+    || env.PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID?.trim();
+  const environment =
+    env[WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY]?.trim()
+    || env.PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT?.trim();
+  if (
+    !instanceId
+    || !environment
+    || !VALID_BROKER_ENVIRONMENTS.has(environment as CloudStackEnvironment)
+  ) {
+    return undefined;
+  }
+  return Object.freeze({
+    instanceId,
+    environment: environment as CloudStackEnvironment,
+  });
+}
+
+export interface IdleWebhookBrokerIdentities {
+  slack?: WebhookBrokerIdentity | null;
+  photon?: WebhookBrokerIdentity | null;
+  github?: WebhookBrokerIdentity | null;
+}
 
 export interface IdleIncomingWakeProof {
   capability: IdleIncomingWakeCapability;
   apiWakeAdmission?: ApiWakeAdmission;
+  completedActionIds?: readonly string[];
+  mcp?: IdleMcpSleepProof;
   connectionIds: string[];
   endpointIds: string[];
   /** A broker enrollment cannot discharge these credential continuity obligations. */
@@ -49,6 +98,9 @@ export async function readIdleIncomingWakeProof(
     ownerId: string;
     receiverOwner: object;
     now?: () => number;
+    inspectionNow?: number;
+    mcpBrokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
+    webhookBrokerIdentities?: IdleWebhookBrokerIdentities;
   },
 ): Promise<IdleIncomingWakeProof | undefined> {
   const capability = input.capabilities?.incomingWake;
@@ -69,7 +121,11 @@ export async function readIdleIncomingWakeProof(
       throw new Error("Incoming wake inspection budget exhausted");
     return Math.max(1, Math.floor(ms));
   };
+  let queries = 0;
+  const inspectionNow = input.inspectionNow ?? Date.now();
   const beforeRead = async () => {
+
+    if ((queries += 2) > 64) throw new Error("Incoming wake query budget exhausted");
     // One shared owner budget, not five seconds multiplied by the row count.
     await tx.execute(
       sql`SELECT set_config('statement_timeout', ${`${remaining()}ms`}, true)`,
@@ -93,16 +149,52 @@ export async function readIdleIncomingWakeProof(
         expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt).toISOString() })),
     });
   }
+  const hostBrokerIdentity = readHostWebhookBrokerIdentity();
+  if (capability.routes.includes("slack-broker-events-v1")) {
+    const slackIdentity = input.webhookBrokerIdentities?.slack === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.slack ?? undefined);
+    const slack = await readSlackIdleIncomingProof(tx, { capabilities: input.capabilities,
+      identity: slackIdentity,
+      receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining,
+      registeredOptions: slackHasRegisteredOptionsAtCurrentBuild });
+    if (slack) {
+      proof.endpointIds.push(...slack.endpointIds);
+      proof.connectionIds.push(...slack.connectionIds);
+      if (slack.completedActionIds.length) proof.completedActionIds = slack.completedActionIds;
+    }
+  }
+  if (capability.routes.includes("photon-broker-events-v1")) {
+    const photonIdentity = input.webhookBrokerIdentities?.photon === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.photon ?? undefined);
+    const photon = await readPhotonIdleIncomingProof(tx, { capabilities: input.capabilities!,
+      identity: photonIdentity,
+      receiverOwner: input.receiverOwner as Db, receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining, inspectionNow });
+    if (!photon) throw new Error("Photon incoming ownership is not settled");
+    proof.endpointIds.push(...photon.endpointIds); proof.connectionIds.push(...photon.connectionIds);
+  }
+  if (capability.routes.includes("mcp-oauth-http-v1")) {
+    const stackId = process.env.PAPERCLIP_CLOUD_STACK_ID;
+    if (!stackId || !capability.mcpOAuthProof) throw new Error("MCP wake challenge is missing");
+    proof.mcp = await readIdleMcpSleepProof(tx, input.receiverOwner, { stackId, ownerId: input.ownerId,
+      capabilityGeneration: capability.generation, challenge: capability.mcpOAuthProof.challenge, now: inspectionNow,
+      brokerIdentitySnapshot: input.mcpBrokerIdentitySnapshot,
+      budget: { beforeRead, check: () => { remaining(); } } });
+    remaining();
+  }
   if (!capability.routes.includes("github-broker-events-v1")) {
     await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
     remaining();
     return proof;
   }
   const broker = capability.githubBroker;
-  const config = paperclipCloudConnectorConfigFromEnv();
+  const githubIdentity = input.webhookBrokerIdentities?.github === undefined
+    ? hostBrokerIdentity
+    : (input.webhookBrokerIdentities.github ?? undefined);
   if (
     !broker ||
-    config?.instanceId !== broker.instanceId ||
+    githubIdentity?.instanceId !== broker.instanceId ||
     !hasConnectionEventWakeReceiver(input.receiverOwner)
   )
     throw new Error("Incoming GitHub receiver is not bound");
@@ -280,12 +372,21 @@ export function incomingWakeWorkQuery(
   proof?: IdleIncomingWakeProof,
   continuityConnectionIds: readonly string[] = [],
 ): SQL | undefined {
+  const mcp = proof?.mcp;
+  const mcpQuery = idleMcpWorkQuery(reason, { ingress: mcp?.ingress, subscriptions: mcp?.subscriptions, transfers: mcp?.transfers, handoffs: mcp?.handoffs })
+    ?? idleExternalAgentIncomingWorkQuery(reason, mcp?.ingress);
+  if (mcpQuery) return mcpQuery;
   const connectionIds = [
     ...(proof?.connectionIds ?? []),
     ...(proof?.requiredContinuityConnectionIds.filter((id) =>
       continuityConnectionIds.includes(id),
     ) ?? []),
   ];
+  if ((reason === "chat_actions" || reason === "chat_deliveries") && proof?.completedActionIds?.length) {
+    const check = idleChatHistoryChecksForOwner(proof.completedActionIds).find(value => value.reason === reason);
+    if (!check) throw new Error("Chat history owner query missing");
+    return typeof check.query === "string" ? sql.raw(check.query) : check.query;
+  }
   if (reason === "agent_api_keys")
     return proof?.apiWakeAdmission !== undefined
       ? sql`SELECT 1 WHERE false`

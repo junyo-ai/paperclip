@@ -17,28 +17,33 @@ export function registerEnvironmentCleanupWork(
   const spacing = input.minimumSpacingMs ?? 30_000;
   function register(queue: DeliveryQueue, run: () => Promise<unknown>, deadline: () => Promise<number | null>, minimumSpacing = spacing) {
     let requested = 1, reconciled = 0, next: number | null = null, earliest = 0;
+    let sweepComplete = false;
+    let lastDeadlineCheckAt = 0;
+    const deadlineRecheckMinMs = Math.min(5_000, minimumSpacing);
     const worker = coordinator.register(queue, {
-      retryMs: spacing, pausePassiveMaintenance: true,
+      retryMs: spacing, coalesceMs: Math.min(1_000, minimumSpacing), pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
       run: async () => {
         if (!input.canRun()) { requested++; next = null; return; }
-        if (Date.now() < earliest) {
+        const now = Date.now();
+        if (now < earliest) {
           next = earliest;
-          if (queue === DELIVERY_QUEUES.historicalCleanup) {
-            // A settled metadata invalidation is not itself cleanup debt. A
-            // cheap owner read can discharge it without advancing the provider
-            // sweep cadence; later notifications keep their own generation.
-            const generation = requested;
+          const generation = requested;
+          if (sweepComplete && now - lastDeadlineCheckAt >= deadlineRecheckMinMs) {
+            lastDeadlineCheckAt = now;
             if (await deadline() === null) { next = null; reconciled = generation; }
           }
           return;
         }
         const generation = ++requested;
-        earliest = Date.now() + minimumSpacing;
+        earliest = now + minimumSpacing;
+        sweepComplete = false;
         await run();
         const due = await deadline();
+        lastDeadlineCheckAt = Date.now();
         next = due === null ? null : Math.max(due, earliest);
         reconciled = generation;
+        sweepComplete = true;
       },
       hasPending: async () => requested !== reconciled,
       nextRunAt: () => next,

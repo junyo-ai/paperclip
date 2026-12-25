@@ -8,13 +8,35 @@ const surfaces = new Set(['agent-chat', 'browser-boundary', 'scoped-external-ass
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 
+export function companySecretBindingApprovalMetadata(declaration) {
+  if (!Object.hasOwn(declaration, 'optionalCompanySecretBindingApproval')) return {};
+  if (declaration.optionalCompanySecretBindingApproval !== true
+    || declaration.scenarioId !== 'secrets.configure-company-secret'
+    || declaration.expectedRunCount !== 3 || declaration.minimumRunCount !== 2
+    || declaration.expectedHumanMessageCount !== 2 || declaration.attemptTimeoutMs !== 480000) {
+    throw new Error('chat_full_catalog_company_approval_invalid');
+  }
+  return { optionalCompanySecretBindingApproval: true, expectedHumanMessageCount: 2 };
+}
+
+export function validateCompanySecretBindingApprovalSource(row, task) {
+  const declared = companySecretBindingApprovalMetadata({ ...row, scenarioId: row.key,
+    expectedRunCount: row.maximumRuns, minimumRunCount: row.minimumRuns });
+  const actual = companySecretBindingApprovalMetadata({ ...task, scenarioId: task.id,
+    minimumRunCount: task.minimumExpectedRunCount ?? task.expectedRunCount,
+    attemptTimeoutMs: task.attemptTimeoutMs?.local });
+  if (JSON.stringify(actual) !== JSON.stringify(declared)) throw new Error('Pinned source approval mismatch');
+}
+
 export function validateFullCatalogManifest(value) {
   if (value?.schema !== 'paperclip.chat-full-catalog-testops-manifest/v1'
     || !/^[a-f0-9]{64}$/.test(value.launcherSha256 ?? '')
     || !/^[a-f0-9]{40}$/.test(value.targetSha ?? '') || !/^[a-f0-9]{40}$/.test(value.metadataSourceSha ?? '')
     || value.profile !== 'runner-opencode' || value.model !== 'openrouter/deepseek/deepseek-v4.1-flash-1017'
-    || !Array.isArray(value.cases) || value.cases.length !== 244) throw new Error('chat_full_catalog_manifest_invalid');
+    || !Array.isArray(value.cases) || value.cases.length !== 236) throw new Error('chat_full_catalog_manifest_invalid');
   for (const row of value.cases) {
+    companySecretBindingApprovalMetadata({ ...row, scenarioId: row.key,
+      expectedRunCount: row.maximumRuns, minimumRunCount: row.minimumRuns });
     const task = legacy.has(row.key) ? row.key.slice(6) : row.key;
     if (!/^[a-z0-9-]+\.[a-z0-9-]+$/.test(row.key ?? '') || row.canonicalScenario !== row.key || row.scenario !== task
       || row.area !== row.key.split('.')[0] || !text(row.name) || !text(row.title)
@@ -36,9 +58,9 @@ export function validateFullCatalogManifest(value) {
       || row.screenshot !== null && !/^[a-z0-9-]+\.png$/.test(row.screenshot)) throw new Error('chat_full_catalog_row_invalid');
   }
   for (const key of ['key', 'executionId', 'fullName']) {
-    if (new Set(value.cases.map(row => row[key])).size !== 244) throw new Error('chat_full_catalog_identity_conflict');
+    if (new Set(value.cases.map(row => row[key])).size !== 236) throw new Error('chat_full_catalog_identity_conflict');
   }
-  if (!Array.isArray(value.source?.scenarioFiles) || value.source.scenarioFiles.length !== 35
+  if (!Array.isArray(value.source?.scenarioFiles) || value.source.scenarioFiles.length !== 34
     || !/^[a-f0-9]{64}$/.test(value.source.descriptorSha256 ?? '')) throw new Error('chat_full_catalog_provenance_invalid');
   return value;
 }

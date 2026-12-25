@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, heartbeatRuns, issues, companies, companyMemberships, createDb, instanceSettings, pluginConfig, plugins, projects, toolApplications, toolConnections, toolConnectionInstalls, toolProfiles, toolMcpGateways, toolProfileBindings, resourceLifecycleEvents, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issues, companies, companyMemberships, applyPendingMigrations, closeFileStorageDb, createDb, instanceSettings, pluginConfig, plugins, projects, toolApplications, toolConnections, toolConnectionInstalls, toolProfiles, toolMcpGateways, toolProfileBindings, resourceLifecycleEvents, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.js";
@@ -15,10 +15,22 @@ import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
 
-const support = await getEmbeddedPostgresTestSupport();
+const externalUrl = process.env.PAPERCLIP_AGENT_RUNTIME_ASSIGNMENTS_TEST_DATABASE_URL;
+const expectedDatabase = process.env.PAPERCLIP_AGENT_RUNTIME_ASSIGNMENTS_EXPECTED_DATABASE;
+if (externalUrl || expectedDatabase) {
+  if (!externalUrl || !expectedDatabase || !/^sleep2_[a-z0-9_]+_test$/.test(expectedDatabase)) {
+    throw new Error("Explicit external fixture URL and expected database are required");
+  }
+  const target = new URL(externalUrl);
+  if (!["postgres:", "postgresql:"].includes(target.protocol) || target.hostname !== "127.0.0.1" || target.port !== "55448" || target.pathname !== `/${expectedDatabase}` || target.search) {
+    throw new Error("External fixture must match the exact owned database");
+  }
+}
+const support = externalUrl ? { supported: true as const } : await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
 
 describeDatabase("connection assignment synchronization", () => {
@@ -30,8 +42,18 @@ describeDatabase("connection assignment synchronization", () => {
   let pluginId: string;
   let applicationId: string;
   let connectionId: string;
-  beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("paperclip-runtime-assignments-"); db = createDb(database.connectionString); }, 90_000);
-  afterAll(async () => { await database?.cleanup(); });
+  beforeAll(async () => {
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    else database = await startEmbeddedPostgresTestDatabase("paperclip-runtime-assignments-");
+    db = createDb(externalUrl ?? database.connectionString, { maxConnections: 4 });
+  }, 90_000);
+  afterAll(async () => {
+    try { if (db) await closeFileStorageDb(db, 1); }
+    finally {
+      try { await db?.$client.end({ timeout: 1 }); }
+      finally { await database?.cleanup(); }
+    }
+  });
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
     companyId = randomUUID(); agentId = randomUUID(); peerId = randomUUID(); pluginId = randomUUID();
@@ -50,7 +72,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -149,8 +171,21 @@ describeDatabase("connection assignment synchronization", () => {
     await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
     const before = (await events()).length;
     await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true } });
+    invalidateInstanceSettingsCache();
     expect(await events()).toHaveLength(before + 2);
-    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({ publicMcp: false, chatConnectors: true });
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: false,
+    });
+    await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true, enableMicrosoftTeamsBot: true } });
+    invalidateInstanceSettingsCache();
+    expect(await events()).toHaveLength(before + 4);
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: true,
+    });
   });
   it("refreshes acknowledged runtime state after managed feature overlays change across restarts", async () => {
     await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
@@ -158,9 +193,9 @@ describeDatabase("connection assignment synchronization", () => {
     const inbox = pluginLifecycleInbox(db, pluginId);
     for (const event of await events()) await inbox.acknowledge(companyId, String(event.id));
     for (const enabled of [true, false]) {
-      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled }, plugins: { autoInstall: [] } }));
+      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled, enableMicrosoftTeamsBot: enabled }, plugins: { autoInstall: [] } }));
       const before = (await events()).length;
-      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean }> = [];
+      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean }> = [];
       const call = vi.fn(async (_plugin, _method, event) => {
         const state = await pluginAgentRuntimeState(db, pluginId, companyId, event.resourceId);
         snapshots.push(state!.connectionAssignments.features);
@@ -170,10 +205,10 @@ describeDatabase("connection assignment synchronization", () => {
       const delivery = registerPluginLifecycleDelivery(coordinator, db, { call, isRunning: () => true, onConfigApplied: () => () => {} } as never, new EventEmitter() as never);
       try {
         await delivery.ready;
-        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: enabled, chatConnectors: enabled })), { timeout: 5000 });
+        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: true, chatConnectors: enabled, microsoftTeamsBot: enabled })), { timeout: 5000 });
         await vi.waitFor(async () => expect(await inbox.list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]), { timeout: 5000 });
         expect(await events()).toHaveLength(before + 2);
-      } finally { delivery.dispose(); await coordinator.stop(); }
+      } finally { await delivery.dispose(); await coordinator.stop(); }
     }
   });
 
@@ -214,7 +249,7 @@ describeDatabase("connection assignment synchronization", () => {
       { companyId, profileKey: "single-target", name: "Single target" },
     ]).returning();
     if (change !== "bind") await db.insert(toolProfileBindings).values({ companyId, profileId: source.id, targetType: "agent", targetId: agentId });
-    const single = createDb(database.connectionString, { maxConnections: 1 });
+    const single = createDb(externalUrl ?? database.connectionString, { maxConnections: 1 });
     const service = toolAccessService(single);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = change === "bind" ? service.bindProfile(source.id, { targetType: "agent", targetId: agentId, priority: 100 })
@@ -244,7 +279,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, [agentId, peerId].sort()[0])).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + [agentId, peerId].sort()[0]}, 0))`);
       locked(); await resume;
     });
     await held;
@@ -302,7 +337,7 @@ describeDatabase("connection assignment synchronization", () => {
       const held = new Promise<void>(resolve => { locked = resolve; });
       const resume = new Promise<void>(resolve => { release = resolve; });
       const blocker = db.transaction(async tx => {
-        await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
         locked(); await resume;
       });
       await held;
@@ -351,7 +386,7 @@ describeDatabase("connection assignment synchronization", () => {
     const held = new Promise<void>(resolve => { locked = resolve; });
     const resume = new Promise<void>(resolve => { release = resolve; });
     const blocker = db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, lower)).for("no key update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"paperclip_agent_runtime:" + lower}, 0))`);
       locked(); await resume;
     });
     await held;

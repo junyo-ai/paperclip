@@ -1,5 +1,5 @@
 export interface AgentConfigurationWarning {
-  code: "runner_option_ignored" | "credential_binding_skipped";
+  code: "runner_option_ignored" | "credential_binding_skipped" | "protected_environment_variable";
   field: string;
   message: string;
 }

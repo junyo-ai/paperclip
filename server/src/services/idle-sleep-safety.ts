@@ -1,10 +1,41 @@
-import { readIdleDeadlineProof, deadlineWorkReplacement, type IdleDeadlineProof } from "./idle-deadline-proof.js";
-import type { DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
+import { idleMcpWorkQuery } from "./public-mcp/idle-work-query.js";
+import {
+  prepareIdleMcpBrokerIdentitySnapshot,
+  type IdleMcpBrokerIdentitySnapshot,
+} from "./public-mcp/idle-wake-proof.js";
+import type { McpWakeAdmission } from "./public-mcp/wake-admission.js";
+import { pendingBudgetEvaluationWorkQuery } from "./budget-evaluation-work.js";
+import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwnerWorkReplacement, readIdleDeadlineProof, deadlineWorkReplacement, type IdleDeadlineProof } from "./idle-deadline-proof.js";
+import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
-import { readIdleIncomingWakeProof, incomingWakeWorkQuery, type IdleIncomingWakeProof } from "./idle-incoming-wake.js";
+import {
+  readIdleIncomingWakeProof,
+  incomingWakeWorkQuery,
+  type IdleIncomingWakeProof,
+  type IdleWebhookBrokerIdentities,
+} from "./idle-incoming-wake.js";
+import {
+  probeWebhookBrokerPluginIdentityStatus,
+  resolveAuthorizedWebhookBrokerPlugin,
+  type WebhookBrokerIdentity,
+} from "./webhook-broker-plugin.js";
+import {
+  getCachedPluginBrokerIdentity,
+  getWebhookBrokerIdentityCacheEpoch,
+} from "./webhook-broker-identity.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import type { VerifiedIdleCapabilities, IdleIncomingWakeCapability } from "./idle-incoming-wake-capability.js";
-import { idleWorkSnapshot } from "./task-admission.js";
+import {
+  beginIdleTrackedWork,
+  idleWorkSnapshot,
+  subscribeTaskDrainChanges,
+  subscribeTaskDrainExpiry,
+} from "./task-admission.js";
 import { readIdleLocalWork, type IdleLocalWork } from "./idle-local-work.js";
 import { readIdleRoutineSchedule, type ScheduledWake } from "./idle-scheduled-work.js";
 import { combineIdleSchedules, readIdleIssueSchedule } from "./idle-issue-schedule.js";
@@ -14,7 +45,7 @@ import { sql, type SQLWrapper } from "drizzle-orm";
 import { createIdleSleepDiagnostics, type IdleSleepDiagnosticSink, type IdleSleepDiagnostics } from "./idle-sleep-diagnostics.js";
 import { verifiedResourceCleanup } from "./cleanup-verification-proof.js";
 import { companyHoldMismatch } from "../modules/agent-lifecycle/index.js";
-import { pendingBudgetRunCancellationPredicate } from "./heartbeat/budget-cancellation.js";
+import { pendingBudgetRunCancellationExistsQuery } from "./heartbeat/budget-cancellation.js";
 import { nativeResponsePresentationPendingQuery } from "./native-runtime/native-response-presentation-query.js";
 import { passiveIdleConversation } from "./conversation-idle-proof.js";
 import { idleChatHistoryChecks } from "./chat-channels/idle-history-proof.js";
@@ -24,6 +55,7 @@ import { idleDecisionHistoryChecks } from "./decision-idle-proof.js";
 import { idleWorkspaceHistoryChecks } from "./workspace-history-idle-proof.js";
 import { idleMcpHistoryChecks } from "./public-mcp/idle-history-proof.js";
 import { idleExternalAgentHistoryChecks } from "../modules/external-agents/index.js";
+import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 
 export const completedHistoryChecks = [
   ...idleChatHistoryChecks, ...idleToolActionHistoryChecks, ...idleBrowserHistoryChecks,
@@ -51,6 +83,7 @@ export interface IdleSleepSafety {
   incomingWake?: IdleIncomingWakeCapability;
   deadlineProof?: IdleDeadlineReceipt;
   apiWakeAdmission?: ApiWakeAdmission;
+  mcpWakeAdmission?: McpWakeAdmission;
 }
 
 export type InspectIdlePlugins = (hold: { ownerId: string; expiresAt: number }) => Promise<{
@@ -72,6 +105,42 @@ export type InspectIdlePlugins = (hold: { ownerId: string; expiresAt: number }) 
 // evidence that a restarted process has no persisted work to recover.
 const workCheck = (reason: string, query: string | SQLWrapper) => ({ reason, query: typeof query === "string" ? sql.raw(query) : query });
 
+export const NATIVE_RUN_FINALIZATION_WORK_QUERY = `SELECT 1 FROM native_run_finalizations f WHERE (
+    f.phase = 'committed' AND f.lease_owner IS NULL AND f.lease_expires_at IS NULL
+    AND f.next_attempt_at IS NULL AND f.control_deadline_at IS NULL
+    AND f.recovery_state IS NULL AND f.recovery_request_id IS NULL
+    AND f.failure_code IS NULL AND f.failure_detail IS NULL
+    AND EXISTS (
+      SELECT 1 FROM heartbeat_runs r
+      JOIN native_run_results result_row ON result_row.id = f.result_id
+        AND result_row.company_id = r.company_id AND result_row.issue_id = r.native_issue_id
+        AND result_row.run_id = r.id AND result_row.completion_contract_id = r.completion_contract_id
+      JOIN work_assessments assessment ON assessment.id = f.assessment_id
+        AND assessment.company_id = r.company_id AND assessment.issue_id = r.native_issue_id
+        AND assessment.run_id = r.id AND assessment.result_id = result_row.id
+      JOIN status_decisions decision ON decision.id = f.decision_id
+        AND decision.company_id = r.company_id AND decision.issue_id = r.native_issue_id
+        AND decision.run_id = r.id AND decision.assessment_id = assessment.id
+      WHERE r.id = f.run_id AND r.company_id = f.company_id AND r.native_issue_id = f.issue_id
+        AND r.runtime_mode = 'native' AND r.native_phase = 'committed'
+        AND ${finishedRun("r")}
+        AND r.result_json->>'finalizationPhase' = 'committed'
+        AND r.result_json->>'nextAttemptAt' IS NULL AND r.result_json->>'failureCode' IS NULL
+        AND r.result_json->>'originalFailureCode' IS NULL
+        AND result_row.schema_status = 'accepted'
+        AND ${nativeEffectiveRunTerminalStateSqlText("result_row.result_json")} = r.status
+        AND decision.application_state = 'applied' AND decision.applied_at IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM workspace_operations operation
+      WHERE operation.company_id = f.company_id AND operation.issue_id = f.issue_id
+        AND operation.heartbeat_run_id = f.run_id
+        AND operation.phase = 'workspace_finalize' AND operation.status = 'succeeded')
+    AND NOT EXISTS (
+      SELECT 1 FROM status_decision_effects effect WHERE effect.decision_id = f.decision_id
+        AND (effect.company_id <> f.company_id OR effect.issue_id <> f.issue_id
+          OR effect.delivery_state <> 'delivered' OR effect.delivered_at IS NULL
+          OR effect.next_attempt_at IS NOT NULL))
+    ) IS NOT TRUE`;
+
 const WORK_CHECKS = [
   workCheck("agents.execution_or_timer", `SELECT 1 FROM agents WHERE status = 'running' OR
     (status NOT IN ('terminated', 'paused', 'pending_approval') AND
@@ -88,34 +157,52 @@ const WORK_CHECKS = [
     OR receipt ? 'baseline' OR receipt->>'cleanupPending' = 'true'`),
   workCheck("sandbox_creation_operations", `SELECT 1 FROM sandbox_creation_operations WHERE state IN ('pending', 'needs_reconciliation')`),
   workCheck("budget_reservations", `SELECT 1 FROM budget_reservations WHERE state NOT IN ('settled', 'released')`),
+  workCheck("budget_evaluation_work", pendingBudgetEvaluationWorkQuery()),
   workCheck("budget_policies", `SELECT 1 FROM budget_policies WHERE enforcement_version > enforcement_delivered_version`),
   workCheck("agents.lifecycle", `SELECT 1 FROM agents WHERE lifecycle_state IN
     ('preparing', 'verifying', 'pausing', 'resuming', 'terminating', 'cleaning_up')`),
   workCheck("decision_invocations", `SELECT 1 FROM decision_invocations WHERE status = 'running'`),
   workCheck("prompt_injection_invocations", `SELECT 1 FROM prompt_injection_invocations WHERE status = 'running'`),
+  // A pending provider task (MCP Tasks) is polled: the provider cannot wake
+  // Paperclip, so the instance stays awake until the task is settled.
+  // Only while the MCP Tasks setting is on; off, nothing polls these rows.
+  workCheck("tool_mcp_tasks", `SELECT 1 FROM tool_mcp_tasks WHERE next_poll_at IS NOT NULL`),
+  workCheck("responsibility_summary_invocations", `SELECT 1 FROM responsibility_summary_invocations WHERE status = 'running'`),
   // Persistent machine credentials can receive work without a human opening
   // the instance. They need an ingress wake contract before we can sleep.
   workCheck("agent_api_keys", incomingWakeWorkQuery("agent_api_keys")!),
   workCheck("board_api_keys", incomingWakeWorkQuery("board_api_keys")!),
   // Coalescing consumes a request into another run. Retain it as work until
   // both the request and that exact company/agent's run have finished.
-  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w WHERE
-    w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced')
-    OR (w.status = 'coalesced' AND (w.finished_at IS NULL OR NOT EXISTS (
+  // Split into disjoint UNION ALL branches so active, unknown-status,
+  // unfinished-coalesced, and finished-coalesced checks each hit a partial index.
+  workCheck("agent_wakeup_requests", `SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status IN ('queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced', 'queued', 'deferred_issue_execution', 'claimed')
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NULL
+    UNION ALL
+    SELECT 1 FROM agent_wakeup_requests w
+    WHERE w.status = 'coalesced' AND w.finished_at IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM heartbeat_runs r WHERE r.id = w.run_id
         AND r.company_id = w.company_id AND r.agent_id = w.agent_id
-        AND ${finishedRun("r")})))`),
+        AND ${finishedRun("r")})`),
   workCheck("issues", ordinaryIssues),
   // A completed issue can still need its first watchdog review, including a
   // retry after immediate evaluation failed before creating a review/run.
   workCheck("issue_watchdogs", `SELECT 1 FROM issue_watchdogs WHERE status <> 'disabled'`),
   workCheck("workspace_operations", `SELECT 1 FROM workspace_operations WHERE status NOT IN ('succeeded', 'failed', 'cancelled')`),
-  // A local directory has no independent worker. Keep unfamiliar providers,
+  // A local directory or proved saved remote workspace has no independent worker.
+  // Keep unfamiliar providers,
   // runtime/command configuration, reopen fences and due cleanup awake. Runs,
   // operations, runtime services, retained leases and backup work are checked
   // separately; inspecting the row never deletes or shortens retained data.
   workCheck("execution_workspaces", `SELECT 1 FROM execution_workspaces w WHERE (
-    w.provider_type IN ('local_fs', 'git_worktree')
+    (w.provider_type IN ('local_fs', 'git_worktree')
+      OR (w.provider_type = 'cloud_sandbox' AND (${passiveRemoteWorkspace("w")})))
     AND w.strategy_type IN ('project_primary', 'git_worktree')
     AND w.mode IN ('inherit', 'shared_workspace', 'isolated_workspace', 'operator_branch', 'reuse_existing', 'agent_default')
     AND w.status IN ('active', 'idle', 'in_review', 'archived')
@@ -139,8 +226,11 @@ const WORK_CHECKS = [
         AND COALESCE(w.metadata->'config'->>'teardownCommand', '') = ''
         AND COALESCE(w.metadata->'config'->>'cleanupCommand', '') = ''))
     ) IS NOT TRUE`),
-  workCheck("environment_leases", `SELECT 1 FROM environment_leases l WHERE status NOT IN ('released', 'expired')
-    AND (${finishedFailedLease("l")}) IS NOT TRUE`),
+  workCheck("environment_leases", `SELECT 1 FROM environment_leases l
+    WHERE l.status NOT IN ('released', 'expired', 'failed')
+    UNION ALL
+    SELECT 1 FROM environment_leases l
+    WHERE l.status = 'failed' AND (${finishedFailedLease("l")}) IS NOT TRUE`),
   workCheck("environment_custom_image_setup_sessions", `SELECT 1 FROM environment_custom_image_setup_sessions s WHERE
     (s.status IN ('promoted', 'cancelled', 'timed_out', 'failed') AND s.finished_at IS NOT NULL
       AND s.connection_secret_ref IS NULL AND (${verifiedResourceCleanup('s', 'image_setup')})) IS NOT TRUE`),
@@ -160,8 +250,17 @@ const WORK_CHECKS = [
   // An explicit board escalation has no automatic retry. Retain the visible
   // action and all execution/cleanup checks while the board decides what to do.
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
-    AND (${passiveBoardRecovery('a')}) IS NOT TRUE`),
-  workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
+    AND (${passiveBoardRecovery('a')}) IS NOT TRUE ORDER BY a.id LIMIT 1`),
+  workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
+    JOIN companies c ON c.id = rr.company_id
+    WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL
+    UNION ALL
+    SELECT 1 FROM routine_event_triggers t
+    JOIN companies c ON c.id = t.company_id
+    JOIN routines r ON r.id = t.routine_id
+    WHERE c.status = 'active' AND t.enabled = true AND r.status = 'active'
+      AND (t.next_flush_at IS NOT NULL OR EXISTS (
+        SELECT 1 FROM routine_trigger_event_buffer b WHERE b.trigger_id = t.id))`),
   workCheck("external_objects", `SELECT 1 FROM external_objects WHERE NOT is_terminal OR next_refresh_at IS NOT NULL`),
   // Login history keeps its provider reference after teardown. A terminal
   // label alone is insufficient: require a finished, unclaimed session and
@@ -236,41 +335,7 @@ const WORK_CHECKS = [
     WHERE c.status = 'active' AND s.enabled AND s.automatic_updates
       AND (s.access_scope = 'company' OR EXISTS (
         SELECT 1 FROM project_skill_sources b WHERE b.source_id = s.id AND b.company_id = s.company_id AND b.active))`),
-  workCheck("native_run_finalizations", `SELECT 1 FROM native_run_finalizations f WHERE (
-    f.phase = 'committed' AND f.lease_owner IS NULL AND f.lease_expires_at IS NULL
-    AND f.next_attempt_at IS NULL AND f.control_deadline_at IS NULL
-    AND f.recovery_state IS NULL AND f.recovery_request_id IS NULL
-    AND f.failure_code IS NULL AND f.failure_detail IS NULL
-    AND EXISTS (
-      SELECT 1 FROM heartbeat_runs r
-      JOIN native_run_results result_row ON result_row.id = f.result_id
-        AND result_row.company_id = r.company_id AND result_row.issue_id = r.native_issue_id
-        AND result_row.run_id = r.id AND result_row.completion_contract_id = r.completion_contract_id
-      JOIN work_assessments assessment ON assessment.id = f.assessment_id
-        AND assessment.company_id = r.company_id AND assessment.issue_id = r.native_issue_id
-        AND assessment.run_id = r.id AND assessment.result_id = result_row.id
-      JOIN status_decisions decision ON decision.id = f.decision_id
-        AND decision.company_id = r.company_id AND decision.issue_id = r.native_issue_id
-        AND decision.run_id = r.id AND decision.assessment_id = assessment.id
-      WHERE r.id = f.run_id AND r.company_id = f.company_id AND r.native_issue_id = f.issue_id
-        AND r.runtime_mode = 'native' AND r.native_phase = 'committed'
-        AND ${finishedRun("r")}
-        AND r.result_json->>'finalizationPhase' = 'committed'
-        AND r.result_json->>'nextAttemptAt' IS NULL AND r.result_json->>'failureCode' IS NULL
-        AND r.result_json->>'originalFailureCode' IS NULL
-        AND result_row.schema_status = 'accepted'
-        AND result_row.result_json->'terminal'->>'runTerminalState' = r.status
-        AND decision.application_state = 'applied' AND decision.applied_at IS NOT NULL)
-    AND EXISTS (SELECT 1 FROM workspace_operations operation
-      WHERE operation.company_id = f.company_id AND operation.issue_id = f.issue_id
-        AND operation.heartbeat_run_id = f.run_id
-        AND operation.phase = 'workspace_finalize' AND operation.status = 'succeeded')
-    AND NOT EXISTS (
-      SELECT 1 FROM status_decision_effects effect WHERE effect.decision_id = f.decision_id
-        AND (effect.company_id <> f.company_id OR effect.issue_id <> f.issue_id
-          OR effect.delivery_state <> 'delivered' OR effect.delivered_at IS NULL
-          OR effect.next_attempt_at IS NOT NULL))
-    ) IS NOT TRUE`),
+  workCheck("native_run_finalizations", NATIVE_RUN_FINALIZATION_WORK_QUERY),
   ...completedHistoryChecks.map(check => workCheck(check.reason, check.query)),
 ] as const;
 
@@ -278,7 +343,60 @@ function sameQuietHold(before: IdleSleepDrainStatus, after: IdleSleepDrainStatus
   return before.ownerId === after.ownerId && before.draining && after.draining && before.activeRuns === 0 && before.pendingWakes === 0
     && after.activeRuns === 0 && after.pendingWakes === 0
     && before.startedAt !== null && after.startedAt?.getTime() === before.startedAt.getTime()
-    && (after.expiresAt === null || after.expiresAt.getTime() > now);
+    && before.expiresAt !== null && before.expiresAt.getTime() > now
+    && after.expiresAt?.getTime() === before.expiresAt.getTime();
+}
+
+type HoldScopedWebhookBrokerEntry = {
+  pluginId: string;
+  processToken: symbol | null;
+  cacheEpoch: number;
+  identity: WebhookBrokerIdentity;
+};
+
+type HoldScopedWebhookBrokerState = {
+  workerManager: PluginWorkerManager;
+  holdKey: string;
+  drainTransitionGeneration: number;
+  expiresAtMs: number;
+  entries: Map<string, HoldScopedWebhookBrokerEntry>;
+};
+
+const holdScopedWebhookBrokerIdentities = new WeakMap<Db, HoldScopedWebhookBrokerState>();
+let drainHoldTransitionGeneration = 0;
+subscribeTaskDrainChanges(() => { drainHoldTransitionGeneration += 1; });
+subscribeTaskDrainExpiry(() => { drainHoldTransitionGeneration += 1; });
+
+function holdIdentityKey(hold: IdleSleepDrainStatus): string {
+  return `${hold.ownerId}:${hold.startedAt!.getTime()}:${hold.expiresAt!.getTime()}`;
+}
+
+function getOrResetHoldWebhookBrokerState(
+  db: Db,
+  workerManager: PluginWorkerManager,
+  hold: IdleSleepDrainStatus,
+  nowMs: number,
+): HoldScopedWebhookBrokerState {
+  const holdKey = holdIdentityKey(hold);
+  const existing = holdScopedWebhookBrokerIdentities.get(db);
+  if (
+    existing
+    && existing.workerManager === workerManager
+    && existing.holdKey === holdKey
+    && existing.drainTransitionGeneration === drainHoldTransitionGeneration
+    && existing.expiresAtMs > nowMs
+  ) {
+    return existing;
+  }
+  const fresh: HoldScopedWebhookBrokerState = {
+    workerManager,
+    holdKey,
+    drainTransitionGeneration: drainHoldTransitionGeneration,
+    expiresAtMs: hold.expiresAt!.getTime(),
+    entries: new Map(),
+  };
+  holdScopedWebhookBrokerIdentities.set(db, fresh);
+  return fresh;
 }
 
 /** Inventory persisted work after the task-drain admission hold lands.
@@ -288,6 +406,8 @@ export interface IdleSleepSafetyOptions {
   incomingWake?: VerifiedIdleCapabilities;
   deadlineCapability?: VerifiedIdleCapabilities;
   collectDiagnostics?: true;
+  prepareLocalWork?: (input: { canPrepare: () => boolean }) => Promise<IdleLocalWork>;
+  deadlineOwners?: IdleDeadlineOwners;
 }
 
 export async function readIdleSleepSafety(
@@ -315,16 +435,18 @@ export async function readIdleSleepSafety(
     const wake = deadlineProof ? deadlineProof.scheduledWake : scheduledWake;
     return { version: backgroundWork === "none" && (incomingProof || deadlineProof) ? 3 : backgroundWork === "none" && wake ? 2 : 1, backgroundWork,
       ...(backgroundWork === "none" && incomingProof ? { incomingWake: incomingProof.capability,
-        ...(incomingProof.apiWakeAdmission ? { apiWakeAdmission: incomingProof.apiWakeAdmission } : {}) } : {}),
+        ...(incomingProof.apiWakeAdmission ? { apiWakeAdmission: incomingProof.apiWakeAdmission } : {}),
+        ...(incomingProof.mcp ? { mcpWakeAdmission: incomingProof.mcp.ingress.admission } : {}) } : {}),
       ...(backgroundWork === "none" && deadlineProof?.generation ? { deadlineProof: {
         catalog: "domain_deadlines_v1" as const, generation: deadlineProof.generation } } : {}),
       ...(backgroundWork === "none" && wake ? { scheduledWake: wake } : {}),
       ...(diagnostics ? { diagnostics } : {}) };
   };
   const before = getDrainStatus();
-  const localBefore = idleWorkSnapshot();
+  let localBefore = idleWorkSnapshot();
   const owned = () => Boolean(ownerId && ownerId === before.ownerId && before.expiresAt !== null);
   if (!sameQuietHold(before, before, now()) || (diagnostic && !owned())) {
+    holdScopedWebhookBrokerIdentities.delete(db);
     diagnostic?.record("inspection.hold", "unknown");
     diagnostic?.record("durable.snapshot", "not_checked");
     return report("unknown");
@@ -332,6 +454,169 @@ export async function readIdleSleepSafety(
   diagnostic?.record("inspection.hold", "none");
   let failureReason = "local.inspection";
   try {
+    if (options.prepareLocalWork && !diagnostic) {
+      if (!owned() || localBefore.active !== 0) return report("unknown");
+      const finish = beginIdleTrackedWork();
+      const preparation = idleWorkSnapshot();
+      const canPrepare = () => {
+        const current = getDrainStatus();
+        const work = idleWorkSnapshot();
+        return sameQuietHold(before, current, now())
+          && work.active === 1 && work.generation === preparation.generation;
+      };
+      let prepared: IdleLocalWork;
+      let current: boolean;
+      try {
+        if (!canPrepare()) return report("unknown");
+        prepared = await options.prepareLocalWork({ canPrepare });
+        current = canPrepare();
+      } finally { finish(); }
+      if (!current) return report("unknown");
+      if (prepared !== "none") return report(prepared);
+      localBefore = idleWorkSnapshot();
+    }
+    let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
+    let webhookBrokerIdentities: IdleWebhookBrokerIdentities | undefined;
+    if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
+      failureReason = "durable.snapshot";
+      mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      });
+      if (mcpBrokerIdentitySnapshot) {
+        if (!sameQuietHold(before, getDrainStatus(), now())) {
+          diagnostic?.record("inspection.hold", "unknown");
+          diagnostic?.record("durable.snapshot", "not_checked");
+          return report("unknown");
+        }
+        localBefore = idleWorkSnapshot();
+      }
+      failureReason = "local.inspection";
+    }
+    const incomingRoutes = options.incomingWake?.incomingWake?.routes ?? [];
+    const needsSlackBrokerIdentity = incomingRoutes.includes("slack-broker-events-v1");
+    const needsPhotonBrokerIdentity = incomingRoutes.includes("photon-broker-events-v1");
+    const needsGitHubBrokerIdentity = incomingRoutes.includes("github-broker-events-v1");
+    const webhookWorkerManager = getRegisteredPluginWorkerManager(db);
+    if (
+      (needsSlackBrokerIdentity || needsPhotonBrokerIdentity || needsGitHubBrokerIdentity)
+      && owned()
+      && localBefore.active === 0
+      && webhookWorkerManager
+    ) {
+      failureReason = "durable.snapshot";
+      const holdState = getOrResetHoldWebhookBrokerState(db, webhookWorkerManager, before, now());
+      const probeOptions = {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      };
+      const resolveBrokerIdentity = async (
+        entryKey: string,
+        selection: {
+          channel?: "slack-events" | "slack-forms" | "photon-receiver" | "github-app";
+          method?: "runChannelBrokerOperation" | "setWebhookBinding";
+        },
+      ): Promise<WebhookBrokerIdentity | undefined> => {
+        const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
+          ...selection,
+          companyId: null,
+          workerManager: webhookWorkerManager,
+        });
+        if (!plugin) {
+          holdState.entries.delete(entryKey);
+          return undefined;
+        }
+        const cacheEpoch = getWebhookBrokerIdentityCacheEpoch(plugin.workerManager);
+        const nowMs = now();
+        const cached = getCachedPluginBrokerIdentity(plugin, selection.channel, nowMs);
+        if (cached.hit) {
+          if (cached.identity) {
+            holdState.entries.set(entryKey, {
+              pluginId: plugin.pluginId,
+              processToken: plugin.processToken,
+              cacheEpoch,
+              identity: cached.identity,
+            });
+            return cached.identity;
+          }
+          if (!cached.transientFailure) {
+            holdState.entries.delete(entryKey);
+            return undefined;
+          }
+        }
+        // Reuse verified identity captured earlier under the same active hold so
+        // repeated sleep checks >60s apart never call back into held plugin workers.
+        const held = holdState.entries.get(entryKey);
+        if (
+          held
+          && held.pluginId === plugin.pluginId
+          && held.processToken === plugin.processToken
+          && held.cacheEpoch === cacheEpoch
+          && holdState.expiresAtMs > nowMs
+        ) {
+          return held.identity;
+        }
+        const resolution = await probeWebhookBrokerPluginIdentityStatus(plugin, {
+          ...probeOptions,
+          channel: selection.channel,
+        });
+        if (resolution.identity) {
+          holdState.entries.set(entryKey, {
+            pluginId: plugin.pluginId,
+            processToken: plugin.processToken,
+            cacheEpoch,
+            identity: resolution.identity,
+          });
+          return resolution.identity;
+        }
+        return undefined;
+      };
+      const [slackEventsIdentity, slackFormsIdentity, photonIdentity, githubIdentity] = await Promise.all([
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity("slack-events", { channel: "slack-events", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity("slack-forms", { channel: "slack-forms", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsPhotonBrokerIdentity
+          ? resolveBrokerIdentity("photon-receiver", { channel: "photon-receiver", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsGitHubBrokerIdentity
+          ? resolveBrokerIdentity("github-app", { channel: "github-app" }).then(
+              (identity) => identity ?? resolveBrokerIdentity("github-bindings", { method: "setWebhookBinding" }),
+            )
+          : Promise.resolve(undefined),
+      ]);
+      let slackIdentity: WebhookBrokerIdentity | null | undefined;
+      if (slackEventsIdentity && slackFormsIdentity) {
+        if (
+          slackEventsIdentity.instanceId === slackFormsIdentity.instanceId
+          && slackEventsIdentity.environment === slackFormsIdentity.environment
+        ) {
+          slackIdentity = slackEventsIdentity;
+        } else {
+          // Disagreeing Slack event and form brokers must fail closed rather than fall back to host env.
+          slackIdentity = null;
+        }
+      } else {
+        slackIdentity = slackEventsIdentity ?? slackFormsIdentity;
+      }
+      if (slackIdentity !== undefined || photonIdentity || githubIdentity) {
+        webhookBrokerIdentities = {
+          ...(slackIdentity !== undefined ? { slack: slackIdentity } : {}),
+          ...(photonIdentity ? { photon: photonIdentity } : {}),
+          ...(githubIdentity ? { github: githubIdentity } : {}),
+        };
+      }
+      if (!sameQuietHold(before, getDrainStatus(), now())) {
+        holdScopedWebhookBrokerIdentities.delete(db);
+        diagnostic?.record("inspection.hold", "unknown");
+        diagnostic?.record("durable.snapshot", "not_checked");
+        return report("unknown");
+      }
+      localBefore = idleWorkSnapshot();
+      failureReason = "local.inspection";
+    }
     const localFirst = await inspectLocalWork(diagnostic?.record);
     diagnostic?.record("local.inspection", localFirst);
     if (localFirst !== "none" && !diagnostic) return report(localFirst);
@@ -368,14 +653,29 @@ export async function readIdleSleepSafety(
     let scheduledWake: ScheduledWake | undefined;
     const blocked = await db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = '5s'`);
+      const mcpTasksEnabled = (await instanceSettingsService(db).getExperimentalReadOnly(tx)).enableMcpTasks;
       if (options.incomingWake?.incomingWake) {
         if (!ownerId || ownerId !== before.ownerId) return undefined;
-        incomingProof = await readIdleIncomingWakeProof(tx, { capabilities: options.incomingWake, ownerId, receiverOwner: db });
+        incomingProof = await readIdleIncomingWakeProof(tx, {
+          capabilities: options.incomingWake,
+          ownerId,
+          receiverOwner: db,
+          inspectionNow: now(),
+          mcpBrokerIdentitySnapshot,
+          webhookBrokerIdentities,
+        });
       }
       if (deadlines) {
         if (!owned() || !scheduledRoutines || !scheduledIssueMonitors) return undefined;
-        const routine = await readIdleRoutineSchedule(tx, ownerId!, now());
-        const issue = await readIdleIssueSchedule(tx, ownerId!, now());
+        const inspectionBudget = createIdleDeadlineInspectionBudget(now(), before.expiresAt!.getTime());
+        const reader = {
+          select: (...args: unknown[]) => { inspectionBudget.beforeQuery(); return Reflect.apply(tx.select, tx, args); },
+          execute: (...args: unknown[]) => { inspectionBudget.beforeQuery(); return Reflect.apply(tx.execute, tx, args); },
+        } as Pick<Db, "select" | "execute">;
+        const owners = await readIdleDeadlineOwners(reader, now(), options.deadlineOwners, inspectionBudget.check);
+        const issueWaits = Object.values(owners).flatMap(owner => owner.snapshot.blocked ? [] : [...(owner.issueWaits ?? [])]);
+        const routine = await readIdleRoutineSchedule(reader, ownerId!, now());
+        const issue = await readIdleIssueSchedule(reader, ownerId!, now(), issueWaits);
         diagnostic?.record("routines.schedule", routine.inspectionComplete === false ? "unknown" : routine.blocked ? "present" : "none");
         diagnostic?.record("issues.schedule", issue.inspectionComplete === false ? "unknown" : issue.blocked ? "present" : "none");
         diagnostic?.expect(["deadlines.catalog"]);
@@ -386,7 +686,7 @@ export async function readIdleSleepSafety(
           deadlineProof = await readIdleDeadlineProof(tx, { ownerId: ownerId!, expiresAt: before.expiresAt!.getTime() }, {
             now: now(), verifiedCapability: options.deadlineCapability,
             quietPluginIds: quietPlugins, quietPluginGeneration, quietPluginCatalog,
-            scheduledWake, passiveGeneration: issue.generation,
+            scheduledWake, passiveGeneration: issue.generation, owners, inspectionBudget, mcp: incomingProof?.mcp?.schedule,
           });
         }
         diagnostic?.record("deadlines.catalog", deadlineProof.blocked ? "present" : "none");
@@ -397,14 +697,28 @@ export async function readIdleSleepSafety(
         (!scheduledRoutines || check.reason !== "routines")
         && (!scheduledIssueMonitors || check.reason !== "issues"))
         .map(check => {
+          if (check.reason === "tool_mcp_tasks") return { ...check,
+            query: sql`SELECT 1 FROM tool_mcp_tasks WHERE next_poll_at IS NOT NULL AND ${mcpTasksEnabled}` };
           const replacement = deadlineProof?.blocked === false ? deadlineWorkReplacement(check.reason) : undefined;
-          return { ...check, query: incomingWakeWorkQuery(check.reason, incomingProof,
-            deadlineProof?.githubContinuity?.connectionIds) ?? (replacement ? sql.raw(replacement) : check.query) };
+          const mcp = incomingProof?.mcp;
+          const mcpRetryQuery = mcp && deadlineProof?.blocked === false && deadlineProof.mcp === mcp.schedule
+            ? idleMcpWorkQuery(check.reason, { ingress: mcp.ingress, subscriptions: mcp.subscriptions, retries: mcp.retries }) : undefined;
+          return { ...check, query: mcpRetryQuery ?? incomingWakeWorkQuery(check.reason, incomingProof,
+            deadlineProof?.githubContinuity?.connectionIds) ?? deadlineOwnerWorkReplacement(deadlineProof, check.reason) ?? (replacement ? sql.raw(replacement) : check.query) };
         });
       checks.push(workCheck("agents.company_hold", sql`SELECT 1 FROM agents JOIN companies ON companies.id = agents.company_id
         WHERE ${companyHoldMismatch()}`));
-      checks.push(workCheck("heartbeat_runs.budget_cancellation", sql`SELECT 1 FROM heartbeat_runs WHERE ${pendingBudgetRunCancellationPredicate()}`));
+      checks.push(workCheck("heartbeat_runs.budget_cancellation", pendingBudgetRunCancellationExistsQuery()));
       checks.push(workCheck("native_response_presentation", nativeResponsePresentationPendingQuery()));
+      // A sibling controller process (such as a worker in a multi-process
+      // deployment) may hold stamped or in-flight work before its durable write
+      // commits. Its lease_expires_at is extended into the future only while it
+      // holds work; current-boot, idle/expired, stopped, and fenced rows do not block.
+      checks.push(workCheck("controller_instances.peer_active_lease", sql`SELECT 1 FROM controller_instances
+        WHERE boot_id <> ${currentControllerBootId()}
+          AND stopped_at IS NULL
+          AND fenced_at IS NULL
+          AND lease_expires_at > now()`));
       // Only the current worker's owned runtime drain can exempt a plugin.
       // Missing workers, old SDKs, and newly installed plugins still block.
       checks.push(workCheck("plugins", quietPlugins.length === 0
@@ -449,6 +763,7 @@ export async function readIdleSleepSafety(
       diagnostic?.record("durable.snapshot", "unknown");
       return report("unknown");
     }
+    if (Object.values(deadlineProof?.owners ?? {}).some(owner => !owner.current())) return report("unknown");
     if (!sameQuietHold(before, getDrainStatus(), now())) {
       diagnostic?.record("inspection.hold", "unknown");
       return report("unknown");
@@ -472,6 +787,7 @@ export async function readIdleSleepSafety(
     failureReason = "local.inspection";
     const local = await inspectLocalWork(diagnostic?.record);
     diagnostic?.record("local.inspection", local);
+    if (Object.values(deadlineProof?.owners ?? {}).some(owner => !owner.current())) return report("unknown");
     const after = getDrainStatus();
     const localAfter = idleWorkSnapshot();
     if (!sameQuietHold(before, after, now()) || localAfter.active !== 0 ||

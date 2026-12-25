@@ -4,9 +4,9 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 
 export class NativeExecutionContext {
   readonly id = randomUUID();
-  readonly deadlineAtMs: number;
   readonly signal: AbortSignal;
   readonly execution: NativeExecutionInput;
+  #deadlineAtMs: number;
   #abort = new AbortController();
   #timer: ReturnType<typeof setTimeout>;
   #calls = new Set<object>();
@@ -15,13 +15,30 @@ export class NativeExecutionContext {
   #transport?: Promise<PluginEnvironmentTaskExecutionContext["transport"]>;
   #target?: string;
   #finished = false;
+  #nativeLease?: { bootId: string; leaseOwner: string; generation: number };
   pluginSupported = false;
 
   constructor(execution: NativeExecutionInput, timeoutMs: number) {
     this.execution = execution;
-    this.deadlineAtMs = Date.now() + timeoutMs;
+    this.#deadlineAtMs = Date.now() + timeoutMs;
     this.signal = this.#abort.signal;
     this.#timer = setTimeout(() => this.abort(new Error("native_execution_startup_expired")), timeoutMs);
+    this.#timer.unref?.();
+  }
+
+  get deadlineAtMs(): number { return this.#deadlineAtMs; }
+
+  /** Refresh the startup expiration timer after completing pre-attach recovery (for example released runner registration). */
+  extendDeadline(timeoutMs: number): void {
+    if (this.#finished || this.signal.aborted) return;
+    clearTimeout(this.#timer);
+    const nextTimeoutMs = Math.max(0, timeoutMs);
+    this.#deadlineAtMs = Date.now() + nextTimeoutMs;
+    if (nextTimeoutMs === 0) {
+      this.abort(new Error("native_execution_startup_expired"));
+      return;
+    }
+    this.#timer = setTimeout(() => this.abort(new Error("native_execution_startup_expired")), nextTimeoutMs);
     this.#timer.unref?.();
   }
 
@@ -40,6 +57,19 @@ export class NativeExecutionContext {
       throw new Error("native_execution_context_scope_mismatch");
     }
     this.assertOpen();
+  }
+
+  /** Bind only the coordinator lease actually acquired by this execution. */
+  bindNativeLease(owner: { bootId: string; leaseOwner: string; generation: number }): void {
+    this.assertOpen();
+    if (this.#nativeLease) { this.assertNativeLease(owner); return; }
+    this.#nativeLease = { ...owner };
+  }
+
+  assertNativeLease(owner: { bootId: string; leaseOwner: string; generation: number }): void {
+    this.assertOpen();
+    if (!this.#nativeLease || this.#nativeLease.bootId !== owner.bootId || this.#nativeLease.leaseOwner !== owner.leaseOwner ||
+        this.#nativeLease.generation !== owner.generation) throw new Error("native_execution_context_owner_changed");
   }
 
   async wait<T>(operation: () => Promise<T>): Promise<T> {

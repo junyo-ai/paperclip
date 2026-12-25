@@ -1,7 +1,10 @@
+import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
+import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
-import { errorCopy } from "./errors";
+import { errorCopy, isTransientError } from "./errors";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ApiError, apiErrorFromResponse, type ApiErrorOptions } from "./api-error";
 import { readApiJson } from "./response";
 
@@ -19,7 +22,7 @@ const BASE = "/api";
 // Every same-origin API request made through `apiFetch` (the client, health,
 // session) fails with the chosen shape. Remove the key to end the outage.
 
-export const OUTAGE_SIMULATOR_STORAGE_KEY = "paperclipSimulateOutage";
+export const OUTAGE_SIMULATOR_STORAGE_KEY = DEVICE_STORAGE_KEYS.outageSimulator;
 
 export type SimulatedOutage =
   | { kind: "network"; durationMs: number | null }
@@ -95,10 +98,17 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     if (outage.kind === "network") throw new TypeError("Failed to fetch");
     return simulatedOutageResponse(outage);
   }
-  return fetch(input, init);
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    if (isTransientError(err)) markApiFetchNetworkFailure(err);
+    throw err;
+  }
 }
 
 export interface RequestOptions {
+  /** Do not join an older in-flight read when validating a write. */
+  fresh?: boolean;
   /** Per-caller GET deadline, including the response body. A retry starts a fresh fetch. */
   timeoutMs?: number;
   /** Abort signal wired through to `fetch` and coalescing (per-caller). */
@@ -168,13 +178,14 @@ interface InflightGet {
   refs: Set<symbol>;
 }
 
-const inflightGets = new Map<string, InflightGet>();
+const inflightGets = new Map<string | symbol, InflightGet>();
 
 function coalescedGet<T>(path: string, options?: RequestOptions): Promise<T> {
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(abortError());
 
-  let entry = inflightGets.get(path);
+  const key = options?.fresh ? Symbol(path) : path;
+  let entry = inflightGets.get(key);
   if (!entry) {
     const controller = new AbortController();
     const promise = request<T>(path, {
@@ -186,13 +197,13 @@ function coalescedGet<T>(path: string, options?: RequestOptions): Promise<T> {
     // Clear the shared entry once settled so later calls issue a fresh request.
     promise.then(
       () => {
-        if (inflightGets.get(path) === created) inflightGets.delete(path);
+        if (inflightGets.get(key) === created) inflightGets.delete(key);
       },
       () => {
-        if (inflightGets.get(path) === created) inflightGets.delete(path);
+        if (inflightGets.get(key) === created) inflightGets.delete(key);
       },
     );
-    inflightGets.set(path, created);
+    inflightGets.set(key, created);
     entry = created;
   }
 
@@ -204,8 +215,8 @@ function coalescedGet<T>(path: string, options?: RequestOptions): Promise<T> {
     if (!activeEntry.refs.delete(ref)) return;
     // Last caller gone before the fetch settled → abort the shared request.
     if (activeEntry.refs.size === 0) {
-      if (inflightGets.get(path) === activeEntry) inflightGets.delete(path);
-      activeEntry.controller.abort();
+      if (inflightGets.get(key) === activeEntry) inflightGets.delete(key);
+      activeEntry.controller.abort(intentionalAbortReason());
     }
   };
 
@@ -225,7 +236,7 @@ function coalescedGet<T>(path: string, options?: RequestOptions): Promise<T> {
       timer = setTimeout(() => {
         cleanup();
         // Other callers keep their request, but retries must not rejoin it.
-        if (inflightGets.get(path) === activeEntry) inflightGets.delete(path);
+        if (inflightGets.get(key) === activeEntry) inflightGets.delete(key);
         releaseRef();
         reject(new ApiError(errorCopy("TIMEOUT").body, 408, { error: "TIMEOUT" }));
       }, options.timeoutMs);
@@ -257,6 +268,11 @@ function coalescedGet<T>(path: string, options?: RequestOptions): Promise<T> {
  */
 export function detachInflightGet(path: string): void {
   inflightGets.delete(path);
+}
+
+/** End the sharing scope when identity changes; existing callers still settle. */
+export function detachInflightGets(): void {
+  inflightGets.clear();
 }
 
 function isRequestOptions(value: unknown): value is RequestOptions {

@@ -1,0 +1,7 @@
+name: CI probe
+on: [pull_request, workflow_dispatch]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "probe ok $(date -u)"

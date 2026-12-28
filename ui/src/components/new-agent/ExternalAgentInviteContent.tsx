@@ -138,10 +138,11 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
-  preset, prompt, companyName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
+  preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
   dotDisabledReason, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
+  museAgentName?: string;
   museConnection?: MuseConnectionState;
   museDraft?: MuseInvitationDraft;
   onMuseDraftChange?: (draft: MuseInvitationDraft) => void;
@@ -223,6 +224,9 @@ export function ExternalAgentInviteContent({
           <p className="text-xs text-muted-foreground">{t("hire.museToolsNote", { defaultValue: "Muse uses its own approved tools. Provider usage and cost are unavailable to Paperclip." })}</p>
         </form>
         : muse && museConnection ? <>
+          {(museConnection.problem === "disconnected" || museConnection.problem === "connection_expired") && museAgentName && <p className="text-sm text-muted-foreground">
+            Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent.
+          </p>}
           <MuseConnectionChecks state={museConnection} />
           {museConnection.problem === "no_recent_response" && <Button variant="outline" disabled={busy} onClick={onRetry}>{t("hire.testBackgroundReply", { defaultValue: "Test background reply" })}</Button>}
           {museConnection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>{t("hire.refreshConnection", { defaultValue: "Refresh connection" })}</Button>}

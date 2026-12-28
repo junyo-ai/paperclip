@@ -1,9 +1,10 @@
-# syntax disabled for airgap
-FROM junyo-registry.cn-shenzhen.cr.aliyuncs.com/third-party/library/node:24-trixie-slim AS base
+# CN: syntax directive disabled for airgap; the build frontend in use lacks COPY --exclude/--parents (labs), so those are avoided below.
+# CN: docker.io is unreachable from cn-shenzhen; the base image is pulled through the ACR third-party mirror (digest omitted: the mirror re-manifests images).
+FROM junyo-registry.cn-shenzhen.cr.aliyuncs.com/third-party/library/node:24.24.0-trixie-slim AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini \
+  && apt-get install -y --no-install-recommends ca-certificates gosu curl gh git wget ripgrep python3 tini lsof procps \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable
 # CN: aliyun apt mirror (deb.debian.org is slow/unstable from cn-shenzhen)
@@ -16,12 +17,15 @@ RUN usermod -u $USER_UID --non-unique node \
 
 FROM base AS tailscale-client
 # CN: pkgs.tailscale.com is unreachable from cn-shenzhen; the tarball is
-# baked into the build context (checksums still verified below).
+# baked into the build context (checksum still verified below). amd64 only.
 ARG TARGETARCH=amd64
 WORKDIR /out
 COPY docker/cn/tailscale_1.104.5_amd64.tgz /tmp/tailscale.tgz
 RUN set -eu; \
-    digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7; \
+    case "$TARGETARCH" in \
+      amd64) digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7 ;; \
+      *) echo "Unsupported Tailscale architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
     printf '%s  /tmp/tailscale.tgz\n' "$digest" > /tmp/tailscale.sha256; \
     sha256sum -c /tmp/tailscale.sha256; \
     tar -xzf /tmp/tailscale.tgz --strip-components=1; \
@@ -29,7 +33,15 @@ RUN set -eu; \
     gosu node /out/tailscale version; \
     gosu node /out/tailscaled --version
 COPY docker/tailscale.LICENSE /out/LICENSE
-
+FROM base AS gh-client
+# CN: github.com release downloads are unreachable from cn-shenzhen; use the
+# distro gh already installed in base (kept in the apt list above).
+WORKDIR /out
+RUN set -eu; \
+    mkdir -p /out/bin; \
+    cp "$(command -v gh)" /out/bin/gh; \
+    { cp /usr/share/doc/gh/copyright /out/LICENSE 2>/dev/null || echo "gh (Debian package)" > /out/LICENSE; }; \
+    gosu node /out/bin/gh --version
 FROM base AS runner-lockfile
 WORKDIR /runner-lockfile
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
@@ -59,6 +71,7 @@ COPY packages/kv-demo-mcp-server/package.json packages/kv-demo-mcp-server/
 COPY packages/mcp-server/package.json packages/mcp-server/
 COPY packages/paperclip-eval-kernel/package.json packages/paperclip-eval-kernel/
 COPY packages/paperclip-runner/package.json packages/paperclip-runner/
+COPY packages/routines-catalog/package.json packages/routines-catalog/
 COPY packages/skills-catalog/package.json packages/skills-catalog/
 COPY packages/tailscale-https-broker/package.json packages/tailscale-https-broker/
 COPY packages/teams-catalog/package.json packages/teams-catalog/
@@ -75,6 +88,8 @@ COPY packages/adapters/openclaw-gateway/package.json packages/adapters/openclaw-
 COPY packages/adapters/opencode-local/package.json packages/adapters/opencode-local/
 COPY packages/adapters/pi-local/package.json packages/adapters/pi-local/
 COPY packages/plugins/sdk/package.json packages/plugins/sdk/
+# CN: COPY --parents needs a labs frontend; list the sandbox provider manifests explicitly.
+COPY packages/plugins/sandbox-providers/azure-foundry/package.json packages/plugins/sandbox-providers/azure-foundry/
 COPY packages/plugins/sandbox-providers/boxd/package.json packages/plugins/sandbox-providers/boxd/
 COPY packages/plugins/sandbox-providers/cloudflare/package.json packages/plugins/sandbox-providers/cloudflare/
 COPY packages/plugins/sandbox-providers/createos/package.json packages/plugins/sandbox-providers/createos/
@@ -97,6 +112,22 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
 RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+
+# The production image ships runtime dependencies only. This stage reinstalls
+# the workspace with `--prod` from the same lockfile, offline from the store
+# the full install above filled, so every runtime package resolves to exactly
+# the version the build used. Build and test tooling (Storybook, Vite, Vitest,
+# TypeScript, ...) stays in the `build` stage. pnpm cannot prune a workspace
+# install in place, so the full install's node_modules trees go first.
+FROM deps AS prod-deps
+RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
 
 # Runner image (`--target runner-artifacts`).
 #
@@ -135,14 +166,15 @@ COPY scripts/create-provider-pack-archive.mjs scripts/link-plugin-dev-sdk.mjs sc
 COPY packages/paperclip-eval-kernel /packages/paperclip-eval-kernel
 COPY packages/paperclip-runner /packages/paperclip-runner
 # build:typescript checks the Runner's generated provider-failure contract
-# against this copy, which @paperclipai/shared owns.
-COPY packages/shared/src/provider-failure.generated.ts /packages/shared/src/
+# and the Antigravity model catalog against these copies, which
+# @paperclipai/shared owns.
+COPY packages/shared/src/provider-failure.generated.ts packages/shared/src/antigravity-models.generated.ts /packages/shared/src/
 
 # Debian bookworm is the oldest glibc any consumer runs, so a daemon compiled
 # here also runs on trixie. The pack copies this Node binary as its own
 # interpreter, which is why the exact Node release is pinned and part of the
 # image identity. The digest is the multi-platform index (amd64 and arm64).
-# CN: pinned node pulled via regctl into ACR (docker.io unreachable from cn-shenzhen)
+# CN: pinned node pulled through the ACR third-party mirror (docker.io unreachable from cn-shenzhen).
 FROM junyo-registry.cn-shenzhen.cr.aliyuncs.com/third-party/library/node:24.22.3-bookworm AS runner-artifacts-node
 RUN corepack enable
 
@@ -324,9 +356,8 @@ FROM runner-artifacts-slim AS runner-artifacts
 COPY --link --from=runner-artifacts-build /out-archives/ /
 COPY --link --from=runner-artifacts-build /out-transport/ /
 
-FROM base AS build
+FROM deps AS build
 WORKDIR /app
-COPY --from=deps /app /app
 COPY . .
 COPY --from=runner-artifacts /runner-package/dist /app/packages/paperclip-runner/dist
 COPY --from=runner-artifacts /runner-package/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
@@ -346,11 +377,29 @@ RUN pnpm --filter @paperclipai/plugin-sdk build
 # next RUN as an environment variable. The production stage below declares the
 # same ARG again for the runtime fallback; an ARG goes out of scope at the
 # end of its stage. Empty for local `docker build`, which then writes no stamp.
+# NODE_OPTIONS covers the Node build steps. tsc is a native binary and ignores it.
 ENV NODE_OPTIONS=--max-old-space-size=4096
+# CN: full server build with declarations (the emit-only shortcut was dropped on this line when the CN image pipeline last carried it).
 RUN pnpm --filter @paperclipai/server build
 RUN test -f server/dist/index.js || (echo "ERROR: server build output missing" && exit 1)
 RUN pnpm --filter @paperclipai/server build:runtime \
   && test -f server/dist-runtime/index.mjs || (echo "ERROR: server runtime bundle missing" && exit 1)
+# Drop non-runtime test suites, documentation, maps, and Rust sources so the
+# per-commit /app layer stays small and fast to pull on deploy.
+# CN: the final copies below cannot use COPY --exclude (builtin frontend),
+# so node_modules trees are dropped here after the builds, preserving the one
+# cache path the runner expects, and the oversized context dir goes too.
+RUN rm -rf tests doc docs maps packages/paperclip-runner/runner docker/remote-runtimes \
+    ui/src ui/storybook ui/public screenshots releases rules announcements evals \
+    .claude .devin .greptile packages/db/src/migrations/meta/*_snapshot.json \
+  && cp packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /tmp/runner-build-inputs.json \
+  && find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && mkdir -p packages/paperclip-runner/node_modules/.cache \
+  && cp /tmp/runner-build-inputs.json packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json \
+  && find . -name node_modules -prune -o -type d -name __tests__ -prune -exec rm -rf {} + \
+  && find . -name node_modules -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.test.mts' -o -name '*.test.cts' -o -name '*.test.js' -o -name '*.test.jsx' -o -name '*.test.mjs' -o -name '*.test.cjs' -o -name '*.spec.ts' -o -name '*.spec.tsx' -o -name '*.tsbuildinfo' \) -exec rm -f {} + \
+  && mkdir -p /app/server/provider-assets \
+  && find /app/server/provider-assets -exec touch -h -d @0 {} +
 
 # Remote OpenCode and ACPX runs require a controller-owned provider pack to
 # verify the sandbox installation or stage matching assets. Ship it in the
@@ -362,27 +411,82 @@ FROM base AS runner-provider-pack
 # Never invent a source revision to make an unqualified pack look verified.
 # The pack is ~2.5 GB of provider binaries that change only when a provider
 # version does, next to small files that change on every commit (the manifest
-# carries the source revision). Move the large files to their own tree so
-# production can copy them as a layer that stays identical between commits.
-# Normalized mtimes keep that layer's bytes identical when this stage reruns.
+# carries the source revision). Move both the large pack files and their
+# corresponding stable transport archives (.tar.zst for non-dist/ files) to
+# their own trees so production can copy them as linked layers that stay
+# identical between commits. Normalized mtimes keep those layers' bytes
+# identical when this stage reruns.
 RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
+  mkdir -p /provider-pack /provider-pack-large /provider-pack-archives-stable/provider-pack.archives /provider-pack-transport \
   && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
     cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
       && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
   fi \
+  && if [ -f /provider-pack/provider-pack.json ]; then \
+    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/provider-pack"; const stat = fs.lstatSync(path.join(root, "provider-pack.json")); if (stat.uid !== 0 || stat.gid !== 0) process.exit(1); const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK); if (fs.existsSync("/provider-pack-transport/provider-pack.archive.json")) { const receipt = JSON.parse(fs.readFileSync("/provider-pack-transport/provider-pack.archive.json", "utf8")); if (Array.isArray(receipt.files)) { fs.accessSync("/provider-pack-transport/provider-pack.archives/overlay.tar.zst", fs.constants.R_OK); for (let i = 0; i < receipt.files.length; i++) fs.accessSync(path.join("/provider-pack-transport/provider-pack.archives", `${i}.tar.zst`), fs.constants.R_OK); } }'; \
+  fi \
+  && if [ -f /provider-pack-transport/provider-pack.archive.json ]; then \
+    node -e 'for (const [index, file] of require("/provider-pack-transport/provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives \
+      && while read -r index; do mv "/provider-pack-transport/provider-pack.archives/$index.tar.zst" /provider-pack-archives-stable/provider-pack.archives/; done < /tmp/stable-archives \
+      && rm /tmp/stable-archives; \
+  fi \
   && cd /provider-pack \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
-  && find /provider-pack-large -exec touch -h -d @0 {} +
+  && find /provider-pack-large -exec touch -h -d @0 {} + \
+  && find /provider-pack-archives-stable -exec touch -h -d @0 {} + \
+  && find /provider-pack /provider-pack-transport -exec touch -h -d @0 {} +
+
+FROM base AS production-app-verify
+ARG USER_UID=1000
+ARG USER_GID=1000
+WORKDIR /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+ARG PAPERCLIP_BUILD_COMMIT=""
+# Pre-materialize the cached ~900 MB prod-deps layers at T=0 in parallel with
+# the `build` stage (~96s) instead of waiting until `build` finishes and
+# stalling the post-build critical path by ~28s.
+RUN --mount=type=tmpfs,target=/tmp \
+  test -d /app/node_modules && printf '%s\n' "${PAPERCLIP_BUILD_COMMIT}" > /tmp/paperclip-verify-commit
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app /app
+# Managed plugin workers start with tsx's loader from server/node_modules
+# (server/src/services/bundled-plugin-runtime.ts), `pnpm paperclipai ...` runs
+# the CLI source through that same tsx, and dangling links break module
+# resolution and Cloud package qualification. Run all three checks in a single
+# container invocation before writing `/out/paperclip-runner-build-inputs.json`.
+RUN --mount=type=tmpfs,target=/tmp \
+  set -eu; \
+  ( \
+    find /app -xtype l -print > /tmp/paperclip-dangling-links; \
+    if [ -s /tmp/paperclip-dangling-links ]; then echo "ERROR: dangling links in /app:" >&2; head -n 20 /tmp/paperclip-dangling-links >&2; exit 1; fi \
+  ) & \
+  links_pid=$!; \
+  node --input-type=module -e 'const { createRequire } = await import("node:module"); const { spawnSync } = await import("node:child_process"); const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader(); const require = createRequire(import.meta.url); const cmd = `${require("/app/package.json").scripts.paperclipai} --version`; const res = spawnSync("sh", ["-c", cmd], { cwd: "/app", stdio: "inherit" }); if (res.error) throw res.error; if (res.status !== 0) process.exit(res.status ?? 1);'; \
+  wait "$links_pid"; \
+  mkdir -p /out; \
+  cp -p /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /out/paperclip-runner-build-inputs.json
+
+FROM base AS macos-runner-runtime-install
+WORKDIR /app
+ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
+RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+  --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
+  --mount=type=bind,source=packages/paperclip-runner/package.json,target=/app/packages/paperclip-runner/package.json \
+  --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
+  mkdir -p /opt/paperclip-runner/remote-runtimes \
+  && node /app/scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
+  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
 
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
 # Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
+# the @latest CLI tools and Debian security updates advance weekly). Without
+# it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
@@ -391,7 +495,10 @@ WORKDIR /app
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+  && npm cache clean --force \
+  && rm -rf /root/.npm /root/.cache \
   && apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
@@ -400,44 +507,45 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
+COPY --from=gh-client /out/bin/gh /usr/local/bin/gh
+COPY --from=gh-client /out/LICENSE /usr/local/share/licenses/gh/LICENSE
+RUN gosu node gh --version
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Installed dependencies are ~2.9 GB of /app and change only with the lockfile.
-# Copied from the deps stage as their own layer, a commit that leaves the
-# lockfile alone does not push or pull them again. The build stage writes
-# nothing under the root node_modules, so the rest of /app is copied without it.
-# CN: buildkit v0.17 builtin frontend lacks COPY --exclude (needs 1.7-labs
-# syntax, which the airgap constraint forbids). Copy the build output first,
-# then restore the deps node_modules on top of it — the build stage writes
-# nothing under the root node_modules, so the deps layer wins and the symlink
-# store (.pnpm) survives. The layer cache keys on the whole /app either way.
-COPY --chown=node:node --from=build /app /app
-COPY --chown=node:node --from=deps /app/node_modules /app/node_modules
+# Installed runtime dependencies change only with the lockfile. They are
+# copied from the prod-deps stage as their own linked layer so a commit that
+# leaves the lockfile alone neither re-copies them onto the parent layer nor
+# pushes or pulls them again. The build stage writes nothing under the root
+# node_modules, so the rest of /app is copied without it.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
 
-# Large provider binaries first, linked so the layer does not depend on the
-# per-commit /app layer above; then the small per-commit remainder of the pack.
+# Provider-pack binaries, transport archives, and readability check sit BEFORE
+# the per-commit /app copy so every layer below /app stays small (~373 MB
+# instead of ~2.46 GB). Docker's overlay2 graphdriver keys pulled layers by
+# chainID (parent chain + diffID), so placing ~2.08 GB of unchanged
+# provider-pack layers after /app forced every `docker pull` (both the CI PID 1
+# probe and staging/production deploys) to re-download and re-extract them and
+# forced BuildKit to materialize the 2.18 GB runner-provider-pack stage on
+# every commit.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
-COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
-COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
-# Managed deployments can remap node's UID at startup. This immutable pack
-# contains public code and integrity metadata, never credentials; it must remain
-# readable afterward. The Runner build grants a+rX, and every copy up to this
-# COPY preserves modes.
-# Keep it root-owned and verify access as an unrelated unprivileged UID.
-RUN if [ -f /opt/paperclip-runner/provider-pack/provider-pack.json ]; then \
-    gosu 65534:65534 node -e 'const fs = require("node:fs"); const path = require("node:path"); const root = "/opt/paperclip-runner/provider-pack"; const manifest = JSON.parse(fs.readFileSync(path.join(root, "provider-pack.json"), "utf8")); for (const artifact of Object.values(manifest.payload.artifacts)) fs.readFileSync(path.join(root, artifact.path)); fs.accessSync(path.join(root, manifest.payload.artifacts.nodeCommand.path), fs.constants.X_OK);'; \
-  fi
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-archives-stable/ /opt/paperclip-runner/
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ENV PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH=/opt/paperclip-runner/provider-pack
 
-# Declare per-build metadata after the stable RUN layers. Docker includes
-# in-scope ARG values in a RUN's environment even when its command does not
-# mention them; declaring these earlier invalidates the weekly tool cache.
-# The build stage still receives the commit before writing dist/build-info.json.
-# Empty for local builds, preserving the server's normal version fallbacks.
-ARG PAPERCLIP_BUILD_VERSION=""
+COPY --link --chown=0:0 --from=macos-runner-runtime-install /opt/paperclip-runner/remote-runtimes /opt/paperclip-runner/remote-runtimes
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/server/provider-assets /app/server/provider-assets
+# CN: no COPY --exclude available; the build stage already purged node_modules,
+# so this copy is plain, and the prod root node_modules overlays it explicitly.
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+
 ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_BUILD_VERSION=""
 ENV NODE_ENV=production \
   HOME=/paperclip \
   HOST=0.0.0.0 \
@@ -497,25 +605,25 @@ RUN set -eu; \
     pnpm -C "$dir" install --ignore-workspace --no-lockfile; \
     pnpm -C "$dir" build; \
     test -f "$dir/dist/manifest.js" || { echo "ERROR: $dir is missing dist/manifest.js after build" >&2; exit 1; }; \
-  done
+  done; \
+  find /app/packages/plugins/sandbox-providers -exec touch -h -d @0 {} +
 
-# The hosted image variant ships selected optional peer packages
+# The hosted image variant can ship selected optional peer packages
 # pre-installed. A managed tenant then needs no separate install step.
 # The self-hosted image stays on the opt-in contract: it never runs this
-# stage, so a package like `@sentry/node` stays a true optional peer
-# dependency. A self-hosted operator installs it by hand (see
-# doc/observability.md).
+# stage, so optional peer packages stay opt-in for self-hosted operators
+# (see doc/observability.md).
 #
 # CLOUD_BUNDLED_SERVER_DEPS names the optional peer packages to install.
 # The value is a space-separated list, the same shape as
-# CLOUD_BUNDLED_PLUGINS above. The stage reads each package's version
-# from the `peerDependencies` block of `server/package.json` at build
-# time, so the version has one committed home.
+# CLOUD_BUNDLED_PLUGINS above. When empty, the stage produces an empty
+# node_modules directory. Otherwise it reads each package's version from
+# the `peerDependencies` block of `server/package.json` at build time, so
+# the version has one committed home.
 #
-# The stage fails the build in three cases:
-# - the argument is empty
-# - server/package.json declares no version for a named package
-# - the named package is not an optional peer
+# The stage fails the build when a named package:
+# - has no version declared in server/package.json peerDependencies
+# - is not marked optional in peerDependenciesMeta
 #
 # This check keeps the argument limited to packages the server already
 # treats as optional.
@@ -540,25 +648,35 @@ RUN set -eu; \
 # - an automated check asserts the installed direct version after every
 #   build, so a transitive drift that breaks the package still fails the
 #   build
-FROM build AS cloud-server-deps
+FROM base AS cloud-server-deps
+WORKDIR /app
+COPY package.json .npmrc ./
+COPY server/package.json server/
 WORKDIR /app/.cloud-server-deps
-ARG CLOUD_BUNDLED_SERVER_DEPS="@sentry/node"
+ARG CLOUD_BUNDLED_SERVER_DEPS=""
 RUN set -eu; \
-  test -n "$CLOUD_BUNDLED_SERVER_DEPS" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS is empty; name at least one optional peer package to install" >&2; exit 1; }; \
-  echo '{"name":"paperclip-cloud-server-deps","private":true}' > package.json; \
-  specifiers=""; \
-  for name in $CLOUD_BUNDLED_SERVER_DEPS; do \
-    version="$(node -e "const pkg=require('/app/server/package.json'); const name=process.argv[1]; const version=(pkg.peerDependencies||{})[name]; if(!version){console.error('ERROR: server/package.json declares no peerDependencies version for '+JSON.stringify(name));process.exit(1);} const meta=(pkg.peerDependenciesMeta||{})[name]; if(!meta||meta.optional!==true){console.error('ERROR: '+JSON.stringify(name)+' is not declared as an optional peer dependency in server/package.json; CLOUD_BUNDLED_SERVER_DEPS may name only optional peer packages');process.exit(1);} process.stdout.write(version);" "$name")"; \
-    test -n "$version" || { echo "ERROR: could not resolve a version for '$name'" >&2; exit 1; }; \
-    specifiers="$specifiers ${name}@${version}"; \
-  done; \
-  test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
-  pnpm add --ignore-workspace --no-lockfile $specifiers
+  mkdir -p /app/.cloud-server-deps/node_modules; \
+  if [ -n "$CLOUD_BUNDLED_SERVER_DEPS" ]; then \
+    echo '{"name":"paperclip-cloud-server-deps","private":true}' > package.json; \
+    specifiers=""; \
+    for name in $CLOUD_BUNDLED_SERVER_DEPS; do \
+      version="$(node -e "const pkg=require('/app/server/package.json'); const name=process.argv[1]; const version=(pkg.peerDependencies||{})[name]; if(!version){console.error('ERROR: server/package.json declares no peerDependencies version for '+JSON.stringify(name));process.exit(1);} const meta=(pkg.peerDependenciesMeta||{})[name]; if(!meta||meta.optional!==true){console.error('ERROR: '+JSON.stringify(name)+' is not declared as an optional peer dependency in server/package.json; CLOUD_BUNDLED_SERVER_DEPS may name only optional peer packages');process.exit(1);} process.stdout.write(version);" "$name")"; \
+      test -n "$version" || { echo "ERROR: could not resolve a version for '$name'" >&2; exit 1; }; \
+      specifiers="$specifiers ${name}@${version}"; \
+    done; \
+    test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
+    pnpm add --ignore-workspace --no-lockfile $specifiers; \
+  fi; \
+  find /app/.cloud-server-deps/node_modules -exec touch -h -d @0 {} +
 
 FROM production AS cloud
-COPY --chown=node:node --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
+ARG USER_UID=1000
+ARG USER_GID=1000
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-plugins /app/packages/plugins/sandbox-providers /app/packages/plugins/sandbox-providers
 # Land the isolated install inside the server's own `node_modules`, the
 # directory Node's module resolution walks up to from `/app/server` for
 # both a CommonJS `require.resolve` and an ECMAScript `import` — an entry
 # on `NODE_PATH` would satisfy only the first and silently fail the second.
-COPY --chown=node:node --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --from=cloud-server-deps /app/.cloud-server-deps/node_modules /app/server/node_modules
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi

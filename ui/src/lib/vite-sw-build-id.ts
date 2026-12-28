@@ -83,7 +83,7 @@ export function serviceWorkerBuildIdPlugin(
         buildId = deriveBuildIdFromEntryFileName(entry.fileName);
       }
     },
-    closeBundle() {
+    writeBundle() {
       const swPath = path.resolve(root, outDir, serviceWorkerFileName);
       // rolldown-vite (vite 8) can invoke closeBundle more than once. After the
       // first pass the worker is already stamped; re-stamping would throw.

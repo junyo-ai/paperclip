@@ -15,9 +15,12 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolProfilesQuery } from "@/lib/tools-queries";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { LoadingState, RelativeTime, ToolsPageHeader } from "./shared";
 import { describeError } from "@/api/errors";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 type CreateGatewayDraft = {
   name: string;
@@ -73,8 +76,8 @@ function formatOwner(gateway: ToolMcpGatewayWithTokens, agentNames: Map<string, 
   if (gateway.createdByAgentId) {
     return agentNames.get(gateway.createdByAgentId) ?? `Agent ${shortId(gateway.createdByAgentId)}`;
   }
-  if (gateway.createdByUserId) return `Board user ${shortId(gateway.createdByUserId)}`;
-  return "Board";
+  if (gateway.createdByUserId) return `User ${shortId(gateway.createdByUserId)}`;
+  return "User";
 }
 
 function formatScope(
@@ -132,10 +135,7 @@ export function GatewaysTab({ companyId }: { companyId: string }) {
     queryKey: queryKeys.tools.gateways(companyId),
     queryFn: () => toolsApi.listGateways(companyId),
   });
-  const profilesQuery = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
-  });
+  const profilesQuery = useQuery(toolProfilesQuery(companyId));
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
@@ -525,7 +525,7 @@ export function GatewaysTab({ companyId }: { companyId: string }) {
                         Copy token
                       </Button>
                     </div>
-                    <div className="break-all rounded bg-background px-3 py-2 font-mono text-xs text-muted-foreground">
+                    <div className={cn("break-all rounded bg-background px-3 py-2 font-mono text-xs text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}>
                       {createdToken.token}
                     </div>
                   </div>
@@ -642,7 +642,7 @@ export function GatewaysTab({ companyId }: { companyId: string }) {
                                 Copy
                               </Button>
                             </summary>
-                            <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-background p-3 text-xs text-muted-foreground">
+                            <pre className={cn("mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-background p-3 text-xs text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}>
                               {formatSnippetConfig(snippet.config)}
                             </pre>
                             {snippet.notes.length > 0 ? (

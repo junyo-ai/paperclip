@@ -10,6 +10,7 @@
  */
 
 import type {
+  RunStartupStage,
   PaperclipPluginManifestV1,
   PluginStateScopeKind,
   PluginEventType,
@@ -37,6 +38,7 @@ import type {
   AskUserQuestionsInteraction,
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   CreateIssueThreadInteractionInput,
   PluginIssueOriginKind,
   IssueSurfaceVisibility,
@@ -56,6 +58,7 @@ import type {
   PrincipalPermissionGrant,
   PrincipalType,
   EnvSecretRefBinding,
+  RepositoryIdentity,
 } from "@paperclipai/shared";
 import type { PluginPerformActionContext } from "./protocol.js";
 
@@ -106,6 +109,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,
@@ -144,6 +148,7 @@ export type {
   AskUserQuestionsInteraction,
   RequestConfirmationInteraction,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   CreateIssueThreadInteraction,
   CreateIssueThreadInteractionInput,
   PluginIssueOriginKind,
@@ -276,7 +281,55 @@ export interface ToolRunContext {
    * has no project. Check the value before you use it as a project ID.
    */
   projectId: string;
+  /**
+   * The connection this call runs on. Present only for tools of a plugin
+   * connector (`ctx.connectors.register`). The host resolves it from the
+   * gateway session; tool arguments can never change it.
+   */
+  connection?: ToolRunConnection;
 }
+
+/**
+ * A credential the host resolved for one connector call. It is valid for
+ * that call only; the worker never reads the vault and never sees another
+ * connection's credential.
+ */
+export interface ConnectionCredential {
+  kind: "api_key";
+  value: string;
+}
+
+/** The connection a plugin connector tool runs on. */
+export interface ToolRunConnection {
+  /** Connection id. */
+  id: string;
+  /** The app slug as declared in the manifest (not namespaced). */
+  appSlug: string;
+  /** The connection method key from the manifest. */
+  methodKey: string;
+  /** The grant whose credential the host resolved for this call. */
+  grantId: string;
+  /** Per-connection settings, validated against the method's `settingsSchema`. */
+  settings: Record<string, unknown>;
+  /** Present when the method authenticates. */
+  credential?: ConnectionCredential;
+}
+
+/** The connection passed to `ctx.connectors.listTools`. */
+export type ConnectorToolListConnection = Omit<ToolRunConnection, "grantId"> & { grantId?: string };
+
+/** One tool a dynamic plugin connector offers for a connection. */
+export interface ConnectorToolDescriptor {
+  /** Lowercase letters, digits and underscores. */
+  name: string;
+  displayName?: string;
+  description?: string;
+  risk: "read" | "write" | "destructive";
+  parametersSchema: Record<string, unknown>;
+}
+
+/** Tool run context for a plugin connector tool: `connection` is always present. */
+export type ConnectorToolRunContext = ToolRunContext & { connection: ToolRunConnection };
 
 /**
  * Result returned from a plugin tool handler.
@@ -374,11 +427,24 @@ export interface PluginWorkspace {
   defaultRef: string | null;
   /** Whether this is the project's primary workspace. */
   isPrimary: boolean;
+  /**
+   * Normalized repository identity derived from `repoUrl` and the host
+   * repository ID Core recorded (GitHub `metadata.githubRepositoryId`).
+   * `null` when the workspace has no recognizable remote repository URL.
+   * Absent on hosts that predate this field.
+   *
+   * `host`, `path` and `canonicalUrl` are lookup hints only. Treat two
+   * workspaces as the same repository only after verifying a `hostRepoId`.
+   */
+  repository?: PluginWorkspaceRepository | null;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
   /** ISO 8601 last-updated timestamp. */
   updatedAt: string;
 }
+
+/** Repository identity on a {@link PluginWorkspace}. */
+export type PluginWorkspaceRepository = RepositoryIdentity;
 
 // ---------------------------------------------------------------------------
 // Execution workspace metadata (read-only via ctx.executionWorkspaces)
@@ -743,6 +809,25 @@ export interface PluginActivityClient {
 }
 
 /**
+ * `ctx.environmentTasks` — status reporting for this plugin's Runner tasks.
+ *
+ * Requires `environment.drivers.register`.
+ */
+export interface PluginEnvironmentTasksClient {
+  /**
+   * Report the startup stage of one of this plugin's Runner tasks while the
+   * host waits for an environment task operation on that task (for example
+   * `starting_environment` while a stopped machine starts during `submit`).
+   *
+   * The board shows the reported stage only for the rest of that operation.
+   * When it returns, the host's own stage for the run shows again. The host
+   * ignores a report outside such an operation, for another plugin's task, or
+   * after the run's agent turn has started. It never fails the operation.
+   */
+  reportStartupStage(input: { taskId: string; stage: RunStartupStage }): Promise<void>;
+}
+
+/**
  * `ctx.state` — read and write plugin-scoped key-value state.
  *
  * Each plugin gets an isolated namespace: state written by plugin A can never
@@ -1055,6 +1140,41 @@ export interface PluginToolsClient {
 }
 
 /**
+ * `ctx.connectors` — serve the tools of connectors this plugin declares in
+ * `apps` with `transport: "plugin"`.
+ *
+ * Requires the `connectors.provide` capability. Declaring a connector grants
+ * no tools: agents get them only from a connection installed for them or for
+ * the whole company, exactly like built-in connectors.
+ */
+export interface PluginConnectorsClient {
+  /**
+   * Register the handler for one tool of a plugin connector. Every static
+   * tool in the manifest needs a handler before `setup` returns, or the worker
+   * fails to start.
+   *
+   * @param appSlug - App slug as declared in the manifest
+   * @param toolName - Tool name (`[a-z0-9_]`)
+   * @param fn - Handler. `runCtx.connection` identifies the connection, its
+   *   settings and the credential the host resolved for this call.
+   */
+  register(
+    appSlug: string,
+    toolName: string,
+    fn: (params: unknown, runCtx: ConnectorToolRunContext) => Promise<ToolResult>,
+  ): void;
+  /**
+   * Provide the tool list of a `tools: { kind: "dynamic" }` connector for one
+   * connection. The host caches the result in the connection's catalog and
+   * refreshes it on connect, on settings change and on request.
+   */
+  listTools(
+    appSlug: string,
+    fn: (connection: ConnectorToolListConnection) => Promise<ConnectorToolDescriptor[]>,
+  ): void;
+}
+
+/**
  * `ctx.logger` — structured logging from the plugin worker.
  *
  * Log output is captured by the host, stored, and surfaced in the plugin
@@ -1174,6 +1294,20 @@ export interface PluginTelemetryClient {
     eventName: string,
     dimensions?: Record<string, string | number | boolean>,
   ): Promise<void>;
+}
+
+/**
+ * Sanitized server-side telemetry event delivered to plugins subscribing via
+ * the `telemetry.events.subscribe` capability and `onTelemetryEvent` hook.
+ */
+export interface TelemetryPluginEvent {
+  event: string;
+  distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
+  properties?: Record<string, string | number | boolean | null>;
+  groups?: Record<string, string>;
+  occurredAt?: string;
 }
 
 /**
@@ -1369,7 +1503,7 @@ export interface PluginBudgetIncidentSummary {
 export interface PluginIssueInvocationBlockSummary {
   issueId: string;
   agentId: string;
-  scopeType: "company" | "agent" | "project";
+  scopeType: "company" | "agent" | "project" | "team";
   scopeId: string;
   scopeName: string;
   reason: string;
@@ -1620,6 +1754,12 @@ export interface PluginIssuesClient {
     companyId: string,
     options?: { authorAgentId?: string },
   ): Promise<RequestCheckboxConfirmationInteraction>;
+  requestDecisionView(
+    issueId: string,
+    interaction: Omit<Extract<CreateIssueThreadInteractionInput, { kind: "request_decision_view" }>, "kind">,
+    companyId: string,
+    options?: { authorAgentId?: string },
+  ): Promise<RequestDecisionViewInteraction>;
   /**
    * List the issue-thread interactions (decision cards) on an issue.
    * Requires `issue.interactions.read`.
@@ -1653,8 +1793,10 @@ export interface PluginIssuesClient {
    *
    * Company-scoped and audit-logged host-side; there is no URL surface. Returns
    * `null` for an unknown or cross-company attachment id (indistinguishable by
-   * design). Pass `maxBytes` to refuse over-cap assets — the host throws rather
-   * than partially reading when the stored size exceeds the cap.
+   * design). Buffered base64 reads are capped by the host at 10 MB; pass a
+   * smaller `maxBytes` to tighten the cap further (larger values are clamped to
+   * the 10 MB host ceiling). The host throws rather than partially reading when
+   * the stored size exceeds the effective cap.
    */
   getAttachmentContent(
     attachmentId: string,
@@ -1716,7 +1858,7 @@ export interface PluginAgentRuntimeSkill {
 }
 
 export interface PluginAgentConnectionAssignments {
-  features: { publicMcp: boolean; chatConnectors: boolean };
+  features: { publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean };
   connections: Array<{ id: string; name: string; transport: string; enabled: boolean; status: string }>;
   profileIds: string[];
 }
@@ -2238,6 +2380,9 @@ export interface PluginContext {
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;
 
+  /** Report Runner task startup stages. Requires `environment.drivers.register`. */
+  environmentTasks: PluginEnvironmentTasksClient;
+
   /** Read and write scoped plugin state. Requires `plugin.state.read` / `plugin.state.write`. */
   state: PluginStateClient;
 
@@ -2303,6 +2448,9 @@ export interface PluginContext {
   /** Register agent tool handlers. Requires `agent.tools.register`. */
   tools: PluginToolsClient;
 
+  /** Serve plugin connector tools. Requires `connectors.provide`. */
+  connectors: PluginConnectorsClient;
+
   /** Write plugin metrics. Requires `metrics.write`. */
   metrics: PluginMetricsClient;
 
@@ -2316,3 +2464,45 @@ export interface PluginContext {
    * only when tracing is on and an active host trace context is present. */
   tracer: PluginTracer;
 }
+
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";
+
+export type {
+  TrialMigrationModelOption,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";

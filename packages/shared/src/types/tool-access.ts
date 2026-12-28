@@ -69,7 +69,7 @@ export type {
 
 export type ToolActorType = "agent" | "user" | "system" | "plugin";
 export type ToolConnectionTransport =
-  "mcp_remote" | "rest_api" | "local_stdio" | "chat_sdk" | "runtime_auth" | "voice";
+  "mcp_remote" | "rest_api" | "local_stdio" | "chat_sdk" | "runtime_auth" | "voice" | "plugin";
 export type ToolConnectionPurpose = "tool" | "channel" | "ai";
 export type ToolConnectionAuthKind = "oauth" | "api_key" | "none";
 export type ToolConnectionOwnership =
@@ -77,13 +77,16 @@ export type ToolConnectionOwnership =
 export type ToolConnectionCredentialSource =
   "paperclip_vault" | "vercel_connect";
 export type ToolConnectionStatus = "draft" | "active" | "disabled" | "archived";
-export type ToolConnectionInstallTargetType = "company" | "agent";
-export type ConnectionGrantKind = "organization" | "user" | "agent";
+export const TOOL_CONNECTION_INSTALL_TARGET_TYPES = ["company", "agent", "team"] as const;
+export type ToolConnectionInstallTargetType = (typeof TOOL_CONNECTION_INSTALL_TARGET_TYPES)[number];
+export const CONNECTION_GRANT_KINDS = ["organization", "user", "agent", "team"] as const;
+export type ConnectionGrantKind = (typeof CONNECTION_GRANT_KINDS)[number];
 export type ConnectionGrantStatus =
   "active" | "revoked" | "expired" | "needs_reauthorization";
 export type ToolConnectionCredentialPolicy =
   "shared" | "per_user" | "per_user_with_fallback" | "per_agent";
-export type ConnectionGrantMemberSubjectType = "user";
+export const CONNECTION_GRANT_MEMBER_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ConnectionGrantMemberSubjectType = (typeof CONNECTION_GRANT_MEMBER_SUBJECT_TYPES)[number];
 export type ToolCredentialPlacement = "header" | "env" | "url";
 
 export interface McpConnectionCredentialRef {
@@ -93,6 +96,15 @@ export interface McpConnectionCredentialRef {
   placement: ToolCredentialPlacement;
   key: string;
   prefix?: string | null;
+}
+
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
 }
 
 export interface ToolCredentialSecretRef {
@@ -113,6 +125,7 @@ export interface ToolRedactedValueSummary {
   sha256?: string | null;
   redactedFields?: string[];
   artifactId?: string | null;
+  contentDeletedAt?: string;
 }
 
 export type VercelConnectPrincipalMode = "app" | "user";
@@ -190,6 +203,7 @@ export interface ToolConnection {
   healthStatus: ToolConnectionHealthStatus;
   /** Managed GitHub grant state; transient health failures do not require sign-in. */
   requiresReauthorization?: boolean;
+  firstSignInPending?: boolean;
   healthMessage?: string | null;
   healthCheckedAt: Date | null;
   lastHealthAt?: Date | string | null;
@@ -206,6 +220,42 @@ export interface ToolConnection {
   grants?: ConnectionGrant[];
 }
 
+/**
+ * Narrow `config`/`transportConfig` projection returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export interface ToolConnectionPermissionsViewConfig {
+  sourceTemplateKey?: string;
+}
+
+/**
+ * Narrow projection of `ToolConnection` returned by
+ * `GET /api/companies/:companyId/tools/connections?view=permissions`.
+ */
+export type ToolConnectionPermissionsView = Pick<
+  ToolConnection,
+  | "id"
+  | "companyId"
+  | "applicationId"
+  | "name"
+  | "uid"
+  | "connectionKind"
+  | "connectionPurpose"
+  | "ownership"
+  | "transport"
+  | "authKind"
+  | "credentialSource"
+  | "credentialPolicy"
+  | "status"
+  | "enabled"
+  | "healthStatus"
+  | "createdByUserId"
+  | "installs"
+> & {
+  config?: ToolConnectionPermissionsViewConfig;
+  transportConfig: ToolConnectionPermissionsViewConfig;
+};
+
 export interface ConnectionGrant {
   id: string;
   companyId: string;
@@ -213,6 +263,7 @@ export interface ConnectionGrant {
   kind: ConnectionGrantKind;
   subjectUserId: string | null;
   subjectAgentId?: string | null;
+  subjectTeamId?: string | null;
   providerTenant: {
     name?: string;
     externalId?: string;
@@ -338,6 +389,8 @@ export interface ConnectionGrantsResponse {
   capabilities: ToolConnectionCapabilities;
   currentUserId: string | null;
   members: ConnectionAudienceMember[];
+  dedicatedAgentIds?: string[];
+  canShareDedicatedIdentity?: boolean;
 }
 
 /** A company member that can appear in an organization grant's audience. */
@@ -419,6 +472,7 @@ export interface ToolConnectionRemovalSummary {
   gatewayTokensRevoked: number;
   gatewaySessionsRevoked: number;
   applicationArchived: boolean;
+  openToolCallsClosed: number;
   externalCredentialCleanup?: {
     provider: "vercel_connect";
     userSubjectsAttempted: number;
@@ -427,11 +481,86 @@ export interface ToolConnectionRemovalSummary {
     appSubjectCleanup: "not_applicable" | "manage_in_vercel";
     manageUrl: string;
   } | null;
+  providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
 }
+
+export interface AiSignInRemoval {
+  provider: "google";
+  savedSignIn: "deleted" | "kept_shared" | "not_deleted";
+  providerSignIn: "still_valid";
+}
+
+export type ManagedGoogleRevocationOutcome =
+  | "revoked"
+  | "other_connections_remain"
+  | "provider_revocation_failed"
+  | "binding_not_known"
+  | "provider_revocation_disabled"
+  | "revocation_in_progress"
+  | "revocation_not_available"
+  | "broker_unavailable"
+  | "broker_error"
+  | "credential_unavailable"
+  | "unexpected_error";
+
+export interface ManagedGoogleAccessRemoval {
+  provider: "google";
+  result: "ended" | "ended_unconfirmed" | "other_connections_remain" | "retrying" | "not_ended";
+  outcomes: ManagedGoogleRevocationOutcome[];
+}
+
+export type ConnectionGrantRevocationResult = ConnectionGrant & {
+  providerAccess?: ManagedGoogleAccessRemoval | null;
+  signInRemoval?: AiSignInRemoval | null;
+};
 
 export interface ToolConnectionRemovalResult {
   connection: ToolConnection;
   removal: ToolConnectionRemovalSummary;
+}
+
+export interface ToolConnectionStoredContentCounts {
+  toolCalls: number;
+  approvals: number;
+  appViews: number;
+  runs: number;
+  runsInProgress: number;
+}
+
+export interface ToolConnectionContentDeletionCounts {
+  toolCalls: number;
+  approvals: number;
+  auditEvents: number;
+  appViews: number;
+  runs: number;
+  runsInProgress: number;
+  itemsInProgress: number;
+}
+
+export type ToolConnectionContentDeletionStatus = "pending" | "completed";
+
+export type ToolConnectionContentDeletionReason =
+  | "requested"
+  | "connection_removed"
+  | "access_revoked"
+  | "provider_access_ended"
+  | "member_removed"
+  | "instance_removed";
+
+export interface ToolConnectionContentDeletion {
+  id: string;
+  status: ToolConnectionContentDeletionStatus;
+  reason: ToolConnectionContentDeletionReason;
+  requestedAt: string;
+  completedAt: string | null;
+  retrying: boolean;
+  counts: ToolConnectionContentDeletionCounts;
+}
+
+export interface ToolConnectionStoredContent {
+  stored: ToolConnectionStoredContentCounts;
+  deletion: ToolConnectionContentDeletion | null;
 }
 
 export type ConnectionTokenScope = string | string[];
@@ -805,6 +934,10 @@ export interface ToolProfileWithDetails extends ToolProfile {
   summary: ToolProfileSummary;
 }
 
+export type ToolProfileListItem = Pick<ToolProfileWithDetails, "id" | "name" | "status" | "updatedAt" | "summary"> & {
+  newToolsPendingCount: number;
+};
+
 export type ToolProfileNewToolReviewDecision = "allow" | "keep_blocked";
 
 export interface ToolProfileNewToolReviewItem {
@@ -838,6 +971,18 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
@@ -845,6 +990,18 @@ export interface ToolProfileEffectiveSummary {
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
   allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
+  allowedTools: ToolCatalogSummaryEntry[];
+}
+
+export interface ToolProfileEffectiveConnectionsView {
+  agentId: string;
+  profileIds: string[];
+  allowedConnectionIds: string[];
   installedConnections: ToolConnection[];
 }
 
@@ -1200,10 +1357,14 @@ export interface ToolAppConnectionActionSummary {
 export type ToolOAuthClientRegistrationSource =
   "preconfigured" | "cimd" | "dcr" | "manual";
 
-/** Opaque managed-Cloud exchange; clients never treat the session as a URL. */
+/** Opaque managed-Cloud or plugin same-origin OAuth handoff; clients never treat the session as a URL. */
 export interface ToolOAuthHandoff {
-  kind: "paperclip_cloud";
+  kind: "paperclip_cloud" | "tenant_background";
   session: string;
+  /** Optional server-provided same-origin POST path for exchanging the handoff session. */
+  handoffPath?: string;
+  /** Optional server-provided same-origin path for reauthentication redirects. */
+  reauthPath?: string;
 }
 
 /**
@@ -1220,6 +1381,8 @@ export interface ConnectToolAppAuthChallenge {
   resource?: string | null;
   registrationSource?: ToolOAuthClientRegistrationSource | null;
   manualClientRequired?: boolean;
+  /** Plain-language reason shown with the client fields, when Paperclip has one. */
+  manualClientReason?: string | null;
 }
 
 /** Public half of a key Paperclip holds for machine sign-in. Safe to show and share. */
@@ -1234,6 +1397,29 @@ export interface MachineSignInPublicKey {
 }
 
 /** Machine sign-in settings for one organization connection. Never includes secret or private key values. */
+/** What to configure in AWS for an AWS role connection (`GET /tool-connections/:id/aws-setup`). */
+export type AwsConnectionSetup =
+  /** address_changed: the instance's address differs from the one this connection was saved with. */
+  | { available: false; reason: "no_public_url" | "not_https" | "has_port" | "loopback" | "address_changed" }
+  | {
+      available: true;
+      issuer: string;
+      audience: string;
+      subject: string;
+      providerHost: string;
+      /** The role the template and agent prompt create; named after the connection. */
+      roleName: string;
+      /** The role ARN saved on the connection, once the customer pasted it back. */
+      savedRoleArn: string | null;
+      /** The connection's access level; the template defaults to ReadOnlyAccess only when it is read_only. */
+      accessLevel: "read_only" | "full";
+      trustPolicy: Record<string, unknown>;
+      cloudFormationTemplate: string;
+      cloudFormationConsoleUrl: string;
+      /** True when the company's issuer has a published key, so AWS can validate it. */
+      issuerPublished: boolean;
+    };
+
 export interface MachineSignInStatus {
   connectionId: string;
   method: "paperclip_key" | "client_secret";
@@ -1274,6 +1460,24 @@ export interface ToolAppMetadataPreflightAttempt {
   status: number;
   ok: boolean;
   contentType: string | null;
+}
+
+export type GenericMcpProbeAuthKind =
+  | "none"
+  | "oauth_auto"
+  | "oauth_manual"
+  | "bearer";
+
+/** Read-only auto-detection summary for a pasted custom MCP server URL. */
+export interface GenericMcpProbeResult {
+  endpointUrl: string;
+  detectedAuth: GenericMcpProbeAuthKind;
+  registrationMethod: "cimd" | "dcr" | null;
+  authorizationHost: string | null;
+  issuer: string | null;
+  suggestedName: string | null;
+  toolCount: number | null;
+  oauthCallbackUrl: string | null;
 }
 
 /** Credential-free inspection of a curated app's public MCP/OAuth metadata. */
@@ -1480,6 +1684,7 @@ export type ToolAccessReasonCode =
   | "deny_default"
   | "deny_company_boundary"
   | "deny_disabled_connection"
+  | "deny_connection_not_installed"
   | "deny_disabled_application"
   | "deny_archived_application"
   | "deny_missing_tool"
@@ -1648,6 +1853,7 @@ export interface ToolAccessDecisionInput {
     clientSubjectId?: string | null;
     clientName?: string | null;
     externalClient?: boolean | null;
+    sessionOpenedByUserId?: string | null;
   } | null;
   request: {
     applicationId?: string | null;

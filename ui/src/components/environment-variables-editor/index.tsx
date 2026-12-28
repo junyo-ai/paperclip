@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import {
   forwardRef,
   useCallback,
@@ -121,6 +122,8 @@ export interface EnvironmentVariablesEditorProps {
   value: Record<string, EnvBinding>;
   onChange: (next: Record<string, EnvBinding> | undefined) => void;
   secrets: readonly CompanySecret[];
+  /** True while company secrets are still loading; suppresses false missing-secret warnings. */
+  secretsLoading?: boolean;
   /**
    * Optional company user-secret definitions. When present, the "User secret"
    * source becomes a picker; otherwise operators can type the definition key.
@@ -140,6 +143,10 @@ export interface EnvironmentVariablesEditorProps {
   onDirtyChange?: (dirty: boolean) => void;
   /** Parent owns Save/Discard and flushes the editor through its ref. */
   hideDraftActions?: boolean;
+  /** Open with one blank, focused row when there is nothing saved yet. */
+  startWithEmptyRow?: boolean;
+  /** Label for the add-row action. Defaults to "Add variable". */
+  addLabel?: string;
 }
 
 export type FlushPendingDraftResult =
@@ -161,6 +168,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
   value,
   onChange,
   secrets,
+  secretsLoading = false,
   userSecretDefinitions,
   onCreateSecret,
   onRotateSecret,
@@ -170,10 +178,15 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
   footerHint,
   onDirtyChange,
   hideDraftActions = false,
+  startWithEmptyRow = false,
+  addLabel = "Add variable",
 }: EnvironmentVariablesEditorProps, ref) {
   const toast = useOptionalToastActions();
   const editorRootRef = useRef<HTMLDivElement | null>(null);
-  const [rows, setRows] = useState<EnvRow[]>(() => rowsFromValue(value));
+  const [rows, setRows] = useState<EnvRow[]>(() => {
+    const saved = rowsFromValue(value);
+    return saved.length === 0 && startWithEmptyRow ? [emptyRow()] : saved;
+  });
   const rowsRef = useRef(rows);
   const [committedRows, setCommittedRows] = useState<EnvRow[]>(() => cloneRows(rows));
   const initialValueKey = useMemo(() => normalizedEnvKey(value), []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -186,7 +199,9 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
   const [touchedNames, setTouchedNames] = useState<ReadonlySet<string>>(
     () => new Set(rowsFromValue(value).map((row) => row.name.trim()).filter(Boolean)),
   );
-  const [pendingFocus, setPendingFocus] = useState<{ rowId: string; field: "name" | "value" } | null>(null);
+  const [pendingFocus, setPendingFocus] = useState<{ rowId: string; field: "name" | "value" } | null>(
+    () => (startWithEmptyRow && rows.length === 1 && !rows[0]!.name ? { rowId: rows[0]!.id, field: "name" } : null),
+  );
 
   useEffect(() => {
     rowsRef.current = rows;
@@ -437,12 +452,12 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     () =>
       rows.reduce(
         (count, row) =>
-          computeRowHealth(row, secrets) || computeUserSecretRowHealth(row, userSecretDefinitions)
+          (secretsLoading ? null : computeRowHealth(row, secrets)) || computeUserSecretRowHealth(row, userSecretDefinitions)
             ? count + 1
             : count,
         0,
       ),
-    [rows, secrets, userSecretDefinitions],
+    [rows, secrets, secretsLoading, userSecretDefinitions],
   );
 
   const quickBind = useMemo(() => {
@@ -463,7 +478,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
     <TooltipProvider>
       <div ref={editorRootRef} className="@container/env space-y-2">
       {attentionCount > 1 ? (
-        <p className="inline-flex items-center gap-1.5 text-(length:--text-micro) font-medium text-amber-700 dark:text-amber-400">
+        <p className={`inline-flex items-center gap-1.5 text-(length:--text-micro) font-medium ${uiStyle("text-amber-700 dark:text-amber-400", "text-warning")}`}>
           <AlertCircle className="size-3.5" />
           {attentionCount} bindings need attention
         </p>
@@ -488,6 +503,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
                 row={row}
                 isLast={index === rows.length - 1}
                 secrets={secrets}
+                secretsLoading={secretsLoading}
                 userSecretDefinitions={userSecretDefinitions}
                 recentlyUsedSecrets={recentlyUsedSecrets}
                 disabled={disabled}
@@ -521,12 +537,12 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
           className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
         >
           <Plus className="size-3.5" />
-          Add variable
+          {addLabel}
         </button>
 
         {quickBind.length > 0 && !disabled ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-muted-foreground/70">
+            <span className={`inline-flex items-center gap-1 text-(length:--text-micro) ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}>
               <KeyRound className="size-3" />
               Recently used:
             </span>
@@ -549,15 +565,15 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
       {hasUnsavedChanges && !disabled && !hideDraftActions ? (
         <div
           role="status"
-          className="mt-3 flex w-full flex-col gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-amber-950 shadow-sm dark:bg-amber-500/15 dark:text-amber-100 @[34rem]/env:flex-row @[34rem]/env:items-center @[34rem]/env:justify-between"
+          className={`mt-3 flex w-full flex-col gap-3 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/10 px-3 py-3 text-amber-950 shadow-sm dark:bg-amber-500/15 dark:text-amber-100", "border-warning/30 bg-warning-surface px-3 py-3 text-warning shadow-sm")} @[34rem]/env:flex-row @[34rem]/env:items-center @[34rem]/env:justify-between`}
         >
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="flex items-center gap-2 text-sm font-medium">
-              <span className="size-2 rounded-full bg-amber-500 shadow-(--shadow-extract-13)" />
+              <span className={`size-2 rounded-full ${uiStyle("bg-amber-500", "bg-warning")} shadow-(--shadow-extract-13)`} />
               <span>Unsaved changes</span>
             </div>
             {changeSummaryText ? (
-              <p className="min-w-0 truncate pl-4 text-xs text-amber-950/80 dark:text-amber-100/80" title={changeSummaryText}>
+              <p className={`min-w-0 truncate pl-4 text-xs ${uiStyle("text-amber-950/80 dark:text-amber-100/80", "text-warning")}`} title={changeSummaryText}>
                 {changeSummaryText}
               </p>
             ) : null}
@@ -566,7 +582,7 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
             <button
               type="button"
               onClick={revertDraft}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-amber-500/30 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-amber-500/10 dark:bg-background/80"
+              className={`inline-flex h-9 items-center gap-1.5 rounded-md border ${uiStyle("border-amber-500/30 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-amber-500/10", "border-warning/30 bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-warning/15")} dark:bg-background/80`}
             >
               <RotateCcw className="size-4" />
               Revert
@@ -584,9 +600,9 @@ export const EnvironmentVariablesEditor = forwardRef<EnvironmentVariablesEditorH
         </div>
       ) : null}
 
-      {hint ? <p className="text-(length:--text-micro) text-muted-foreground/70">{hint}</p> : null}
+      {hint ? <p className={uiStyle("text-(length:--text-micro) text-muted-foreground/70", "text-(length:--text-micro) text-muted-foreground")}>{hint}</p> : null}
       {rows.some((row) => row.source === "user_secret" && row.userSecretKey) ? (
-        <p className="inline-flex items-start gap-1 text-(length:--text-micro) text-muted-foreground/70">
+        <p className={`inline-flex items-start gap-1 text-(length:--text-micro) ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}>
           <UserRound className="mt-0.5 size-3 shrink-0" />
           <span>
             User secrets resolve from the user responsible for the run. Required bindings fail until that user

@@ -1,14 +1,16 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo, useState } from "react";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import type { CompanySecret } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { PopoverTitle, PopoverDescription } from "@/components/ui/popover";
 
 const SECRET_NAME_RE = /^[a-z][a-z0-9_]*$/;
 
 const fieldClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40 focus-visible:ring-2 focus-visible:ring-ring/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40 focus-visible:ring-2 focus-visible:ring-ring/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 export interface SecretPopoverFormProps {
   /** Popover heading / body copy differ between the two flows. */
@@ -276,7 +278,7 @@ export function SecretPopoverForm({
         <span className="text-(length:--text-micro) font-medium text-muted-foreground">Value</span>
         <div className="relative">
           <input
-            className={cn(fieldClass, "pr-8", valueError && "border-destructive focus-visible:ring-destructive/40")}
+            className={cn(fieldClass, "pr-8", ANALYTICS_NO_CAPTURE_CLASS, valueError && "border-destructive focus-visible:ring-destructive/40")}
             type={reveal ? "text" : "password"}
             value={value}
             readOnly={mode === "store"}

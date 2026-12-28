@@ -833,11 +833,24 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
     const retry = await request(app).post(`/api/issues/${f.issueId}/retry`)
       .send({ idempotencyKey: randomUUID(), observedRunId: f.retryRunId });
     const retryNow = await request(app).post(`/api/issues/${f.issueId}/scheduled-retry/retry-now`).send({});
+    // The banner's Check now starts the same retry, so it needs the same access.
+    const checkNow = await request(app).post(`/api/issues/${f.issueId}/monitor/check-now`).send({});
 
     expect(retry.status, JSON.stringify(retry.body)).toBe(404);
     expect(retryNow.status, JSON.stringify(retryNow.body)).toBe(404);
+    expect(checkNow.status, JSON.stringify(checkNow.body)).toBe(404);
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.retryRunId));
     expect(run!.status).toBe("scheduled_retry");
+  });
+
+  it("starts the waiting retry from Check now for a member who can see the task", async () => {
+    const f = await seedIssueWithRetry();
+    const app = createApp(boardActor(f.companyId));
+    const checkNow = await request(app).post(`/api/issues/${f.issueId}/monitor/check-now`).send({});
+    expect(checkNow.status, JSON.stringify(checkNow.body)).toBe(200);
+    expect(checkNow.body).toMatchObject({ ok: true, outcome: "promoted" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.retryRunId));
+    expect(run!.status).toBe("queued");
   });
 
   it("promotes the existing scheduled retry and treats duplicate clicks as idempotent", async () => {
@@ -1054,8 +1067,17 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
         await db.update(heartbeatRuns).set({ createdAt: new Date("2026-05-06T18:00:01.000Z") })
           .where(eq(heartbeatRuns.id, f.retryRunId));
         await grant(f, "board-user");
+        const callerRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: callerRunId,
+          companyId: f.companyId,
+          agentId: f.agentId,
+          invocationSource: "on_demand",
+          status: "running",
+          startedAt: now,
+        });
 
-        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", f.sourceRunId, "board-user");
+        const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", callerRunId, "board-user");
         expect(token).not.toBeNull();
         const app = express();
         app.use(express.json());
